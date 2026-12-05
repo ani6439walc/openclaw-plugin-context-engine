@@ -1,0 +1,350 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setTimeout as delay } from "node:timers/promises";
+import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import plugin from "./index.js";
+import { UnifiedContextEngine } from "./engine.js";
+import {
+  TURN_CONTEXT_REGISTRY_SYMBOL,
+  getOrCreateTurnContextRegistry,
+  hashTurnPrompt,
+  type TurnContextRequest,
+} from "./registry.js";
+
+const globalRegistry = globalThis as Record<PropertyKey, unknown>;
+beforeEach(() => {
+  delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+});
+afterEach(() => {
+  delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+  vi.useRealTimers();
+});
+const identity = { sessionId: "s", sessionKey: "agent:example:main" };
+const params = { ...identity, prompt: "ask", messages: [] };
+function setup(config: Record<string, unknown> = {}, receipts = new Map<string, boolean>()) {
+  const hooks = new Map<string, (...args: any[]) => unknown>();
+  const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() };
+  const emitAgentEvent = vi.fn();
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: () => ({
+          registerIfAbsent: async (key: string, value: boolean) => {
+            if (receipts.has(key)) return false;
+            receipts.set(key, value);
+            return true;
+          },
+        }),
+      },
+    },
+    logger,
+    pluginConfig: config,
+    registerContextEngine: (id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      expect(id).toBe("context-engine");
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: (id: string, fn: () => void) => hooks.set(id, fn),
+    lifecycle: { onDispose: (fn: () => void) => hooks.set("dispose", fn) },
+    agent: {
+      events: {
+        emitAgentEvent,
+        registerAgentEventSubscription: (sub: {
+          streams: string[];
+          phases: string[];
+          handle: () => void;
+        }) => {
+          expect(sub.streams).toEqual(["lifecycle"]);
+          expect(sub.phases).toEqual(["end", "error"]);
+          hooks.set("lifecycle", sub.handle);
+        },
+      },
+    },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  const registry = getOrCreateTurnContextRegistry();
+  function add(id: string, fn: (r: TurnContextRequest) => Promise<any>, priority = 10) {
+    registry.register({ id, priority, prepareTurnContext: fn });
+  }
+  function hook(name: string, ...args: unknown[]) {
+    return hooks.get(name)!(...args);
+  }
+  function capture(runId = "r1", extra = {}) {
+    return hook("before_model_resolve", { prompt: "ask" }, { ...identity, runId, ...extra });
+  }
+  function attempt(contributorId: string, runId?: string) {
+    return registry.wasAttempted({
+      contributorId,
+      runId,
+      sessionId: "s",
+      promptHash: hashTurnPrompt("ask"),
+    });
+  }
+  return { engine, add, hook, capture, attempt, logger, emitAgentEvent };
+}
+
+it("keeps the runtime contract and omits any projection of host parameters", async () => {
+  const { engine } = setup();
+  expect(engine.info.id).toBe("context-engine");
+  expect(engine.info.ownsCompaction).toBe(false);
+  expect(engine.info).not.toHaveProperty("acceptedHostParams");
+  expect(engine.compact).toBe(delegateCompactionToRuntime);
+  expect(await engine.ingest()).toEqual({ ingested: false });
+});
+it("preserves captures on failover and ignores stale terminal events", async () => {
+  const { engine, add, capture, hook, attempt } = setup();
+  const received: TurnContextRequest[] = [];
+  add("a", async (request) => {
+    received.push(request);
+    return null;
+  });
+  expect(
+    capture("r1", { senderId: "sender", workspaceDir: "/captured", trigger: "user" }),
+  ).toBeUndefined();
+  await engine.assemble(params);
+  hook("agent_end", { success: false }, { ...identity, runId: "r1" });
+  expect(attempt("a", "r1")).toBeDefined();
+  await engine.assemble(params);
+  expect(received.map((r) => [r.run?.runId, r.run?.senderId, r.workspaceDir])).toEqual([
+    ["r1", "sender", "/captured"],
+    ["r1", "sender", "/captured"],
+  ]);
+  capture("r2");
+  hook("agent_end", { success: true }, { ...identity, runId: "r1" });
+  hook("agent_end", { success: true }, identity);
+  await engine.assemble(params);
+  expect(received.at(-1)?.run?.runId).toBe("r2");
+  hook("agent_end", { success: true }, { ...identity, runId: "r2" });
+  expect(attempt("a", "r2")).toBeUndefined();
+  await engine.assemble(params);
+  expect(received.at(-1)?.run).toBeUndefined();
+  expect(received.at(-1)).toMatchObject({ agentId: "example", workspaceDir: "/factory" });
+  expect(attempt("a", "locked-run")?.status).toBe("skipped");
+});
+
+it.each(["end", "error"])("cleans only execution-settled lifecycle %s", async (phase) => {
+  const { engine, add, capture, hook, attempt } = setup();
+  add("a", async () => null);
+  capture();
+  await engine.assemble(params);
+  for (const event of [
+    { stream: "other", data: { phase, executionSettled: true } },
+    { stream: "lifecycle", data: { phase: "start", executionSettled: true } },
+    { stream: "lifecycle", data: { phase, executionSettled: false } },
+  ]) {
+    hook("lifecycle", { runId: "r1", ...event });
+    expect(attempt("a", "r1")).toBeDefined();
+  }
+  hook("lifecycle", { runId: "r1", stream: "lifecycle", data: { phase, executionSettled: true } });
+  expect(attempt("a", "r1")).toBeUndefined();
+});
+it.each(["session_end", "dispose", "gateway_stop"])(
+  "cleans captures, attempts and aborts in-flight work on %s",
+  async (end) => {
+    const { engine, add, capture, hook, attempt } = setup();
+    add("a", async () => null);
+    capture();
+    await engine.assemble(params);
+    let signal: AbortSignal | undefined;
+    add("pending", async (r) => {
+      signal = r.signal;
+      return new Promise(() => {});
+    });
+    const pending = engine.assemble(params);
+    hook(end, identity);
+    expect(signal?.aborted).toBe(true);
+    expect((await pending).messages).toEqual([]);
+    expect(attempt("a", "r1")).toBeUndefined();
+    expect(attempt("pending", "r1")).toBeUndefined();
+  },
+);
+it.each([
+  "",
+  "  ",
+  "[Subagent Context]",
+  "[Internal task completion event]",
+  "[Inter-session message]",
+  "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
+  "Continue the OpenClaw runtime event.",
+])("retains hook provenance authority for %j", async (prompt) => {
+  const { engine, add, attempt } = setup();
+  const fn = vi.fn();
+  add("a", fn);
+  expect((await engine.assemble({ ...params, prompt })).messages).toEqual([]);
+  expect(fn).not.toHaveBeenCalled();
+  expect(
+    getOrCreateTurnContextRegistry().wasAttempted({
+      contributorId: "a",
+      sessionId: "s",
+      promptHash: hashTurnPrompt(prompt),
+    }),
+  ).toBeUndefined();
+});
+it("marks every registered contributor as skipped on memory flush", async () => {
+  const { engine, add, capture, attempt } = setup({ disabledContributors: ["off"] });
+  const fn = vi.fn();
+  add("a", fn);
+  add("off", fn);
+  capture("r1", { trigger: "memory" });
+  await engine.assemble(params);
+  expect(fn).not.toHaveBeenCalled();
+  for (const id of ["a", "off"]) expect(attempt(id, "r1")?.status).toBe("skipped");
+});
+it("passes the original history through verbatim when disabled", async () => {
+  const { engine, add, attempt } = setup({ enabled: false });
+  const fn = vi.fn();
+  add("a", fn);
+  expect((await engine.assemble(params)).messages).toBe(params.messages);
+  expect(fn).not.toHaveBeenCalled();
+  expect(attempt("a")).toBeUndefined();
+});
+it("marks tight budgets and skips disabled contributors", async () => {
+  const { engine, add, attempt, logger } = setup({ disabledContributors: ["off"] });
+  const fn = vi.fn();
+  add("off", fn);
+  add("a", fn);
+  await engine.assemble({ ...params, tokenBudget: 511 });
+  expect(fn).not.toHaveBeenCalled();
+  expect(attempt("a")?.status).toBe("skipped");
+  expect(attempt("off")).toBeUndefined();
+  expect(logger.debug).toHaveBeenCalledWith(expect.stringContaining("skipped_budget_tight"));
+});
+it("isolates error, skip and timeout, forwards overrides, clamps total and emits safe telemetry", async () => {
+  const { engine, add, attempt, capture, logger, emitAgentEvent } = setup({
+    contributorTimeoutMs: 500,
+    totalTimeoutMs: 650,
+    contributorTimeouts: { hang: 9000 },
+    debugPerfTiming: true,
+  });
+  const budgets: number[] = [];
+  let signal: AbortSignal | undefined;
+  add("hang", async (r) => {
+    signal = r.signal;
+    budgets.push(r.budgetMs);
+    return new Promise(() => {});
+  });
+  add("broken", async () => {
+    throw new Error("sensitive");
+  });
+  add("empty", async () => null);
+  add("fast", async (r) => {
+    budgets.push(r.budgetMs);
+    return { ephemeralContext: "private evidence" };
+  });
+  capture();
+  const output = await engine.assemble(params);
+  expect(JSON.stringify(output.messages)).toContain("private evidence");
+  expect(signal?.aborted).toBe(true);
+  expect(budgets).toContain(500);
+  expect(Math.max(...budgets)).toBeGreaterThan(600);
+  expect(Math.max(...budgets)).toBeLessThanOrEqual(650);
+  for (const [id, status] of [
+    ["hang", "timeout"],
+    ["broken", "error"],
+    ["empty", "skipped"],
+    ["fast", "injected"],
+  ])
+    expect(attempt(id, "r1")?.status).toBe(status);
+  expect(logger.warn).toHaveBeenCalledTimes(2);
+  expect(logger.debug).toHaveBeenCalled();
+  expect(emitAgentEvent).toHaveBeenCalledWith(
+    expect.objectContaining({ stream: "plugin:context-engine", runId: "r1" }),
+  );
+  expect(JSON.stringify(emitAgentEvent.mock.calls)).not.toMatch(/private evidence|sensitive/);
+});
+it("runs both 120ms contributors concurrently across the two-turn hook sequence", async () => {
+  const { engine, add, capture, hook, attempt } = setup();
+  const calls: string[] = [];
+  for (const [id, priority] of [
+    ["hindsight-memory", 10],
+    ["skill-harness", 20],
+  ] as const) {
+    add(
+      id,
+      async (r) => {
+        calls.push(id);
+        await delay(120);
+        return { ephemeralContext: id + " for " + r.prompt };
+      },
+      priority,
+    );
+  }
+  const canonical: { role: "user"; content: string; timestamp: number }[] = [];
+  for (const n of [1, 2]) {
+    const prompt = "question " + n,
+      runId = "r" + n;
+    capture(runId);
+    const start = performance.now();
+    const result = await engine.assemble({ ...params, prompt, messages: canonical });
+    const duration = performance.now() - start;
+    expect(duration).toBeLessThan(190);
+    const rendered = JSON.stringify(result.messages.at(-1));
+    expect(rendered.indexOf("hindsight-memory")).toBeLessThan(rendered.indexOf("skill-harness"));
+    expect(rendered).toContain(prompt);
+    if (n === 2) expect(rendered).not.toContain("question 1");
+    // The two simulated legacy hooks use the shared ledger just like the integrations.
+    const hookStart = performance.now();
+    const memoryHook = attempt("hindsight-memory", runId) ? undefined : "duplicate recall";
+    const skillsHook = attempt("skill-harness", runId)
+      ? { appendSystemContext: "static working set" }
+      : { prependContext: "duplicate routing" };
+    const hookTime = performance.now() - hookStart;
+    expect(hookTime).toBeLessThan(1);
+    expect(memoryHook).toBeUndefined();
+    expect(skillsHook).toEqual({ appendSystemContext: "static working set" });
+    canonical.push({ role: "user", content: prompt, timestamp: n });
+    expect(result.messages).toHaveLength(n);
+    hook("agent_end", { success: true }, { ...identity, runId });
+    expect(JSON.stringify(canonical)).not.toMatch(/openclaw_turn_context|modelPromptProjection/);
+  }
+  expect(calls).toHaveLength(4);
+});
+
+it("acknowledges an advancement key exactly once, even across engine instances", async () => {
+  const receipts = new Map<string, boolean>();
+  const first = setup({}, receipts).engine;
+  const next = setup({}, receipts).engine;
+  const key = { advancementKey: "host-private-key" };
+  const concurrent = await Promise.all([first.commitTurn(key), next.commitTurn(key)]);
+  expect(concurrent.map((r) => r.status).sort()).toEqual(["committed", "duplicate"]);
+  expect(await next.commitTurn(key)).toEqual({ status: "duplicate" });
+  expect([...receipts]).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/), true]]);
+});
+it("forwards the SDK model, provider and tool parameters on a locked-model turn", async () => {
+  const { engine, add } = setup();
+  const spy = vi.fn(async (_request: TurnContextRequest) => null);
+  add("a", spy);
+  const runtimeSettings = { model: { provider: "fixture" } } as NonNullable<
+    Parameters<typeof engine.assemble>[0]["runtimeSettings"]
+  >;
+  const tools = new Set(["echo"]);
+  await engine.assemble({
+    ...params,
+    model: "mock",
+    runtimeSettings,
+    availableTools: tools,
+    citationsMode: "auto",
+  });
+  expect(spy).toHaveBeenCalledWith(
+    expect.objectContaining({
+      modelId: "mock",
+      modelProviderId: "fixture",
+      availableTools: tools,
+      citationsMode: "auto",
+      workspaceDir: "/factory",
+      agentId: "example",
+      run: undefined,
+    }),
+  );
+});
+it("limits the wrapper to available history headroom and records skipped if it cannot fit", async () => {
+  const { engine, add, attempt, logger } = setup({ minHeadroomTokens: 0, maxInjectedChars: 2000 });
+  const fn = vi.fn(async () => ({ ephemeralContext: "文".repeat(5000) }));
+  add("big", fn);
+  await engine.assemble({ ...params, tokenBudget: 1 });
+  expect(attempt("big")?.status).toBe("skipped");
+  expect(fn).not.toHaveBeenCalled();
+  const result = await engine.assemble({ ...params, tokenBudget: 250 });
+  expect(result.estimatedTokens).toBeLessThanOrEqual(250);
+  expect(JSON.stringify(result.messages)).toContain("[truncated]");
+  expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("truncated"));
+});

@@ -1,0 +1,51 @@
+{
+  "name": "context-engine",
+  "version": "0.1.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ani6439walc/openclaw-plugin-context-engine.git"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.12.1",
+      "minGatewayVersion": "2026.12.1"
+    },
+    "build": {
+      "openclawVersion": "2026.12.1",
+      "pluginSdkVersion": "2026.12.1"
+    }
+  },
+  "packageManager": "pnpm@12.8.1",
+  "peerDependencies": {
+    "openclaw": "2026.12.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "7.0.2",
+    "vitest": "5.0.5",
+    "prettier": "3.10.1",
+    "openclaw": "2026.12.1"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "test": "vitest run --maxWorkers=1 --no-file-parallelism",
+    "build": "tsc -p tsconfig.build.json",
+    "test:plugin-loader": "node scripts/test-plugin-loader.mjs"
+  },
+  "files": [
+    "README.md",
+    "LICENSE",
+    "package.json",
+    "openclaw.plugin.json",
+    "dist",
+    "!dist/**/*.test.*",
+    "!dist/**/*.map"
+  ],
+  "license": "MIT",
+  "description": "Concurrent, ephemeral turn context for OpenClaw"
+}
