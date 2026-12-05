@@ -20,7 +20,11 @@ afterEach(() => {
 });
 const identity = { sessionId: "s", sessionKey: "agent:example:main" };
 const params = { ...identity, prompt: "ask", messages: [] };
-function setup(config: Record<string, unknown> = {}, receipts = new Map<string, boolean>()) {
+function setup(
+  config: Record<string, unknown> = {},
+  receipts = new Map<string, boolean>(),
+  hostConfig = {},
+) {
   const hooks = new Map<string, (...args: any[]) => unknown>();
   const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() };
   const emitAgentEvent = vi.fn();
@@ -29,6 +33,7 @@ function setup(config: Record<string, unknown> = {}, receipts = new Map<string, 
     runtime: {
       state: {
         openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
           registerIfAbsent: async (key: string, value: boolean) => {
             if (receipts.has(key)) return false;
             receipts.set(key, value);
@@ -39,6 +44,7 @@ function setup(config: Record<string, unknown> = {}, receipts = new Map<string, 
     },
     logger,
     pluginConfig: config,
+    config: hostConfig,
     registerContextEngine: (id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
       expect(id).toBe("context-engine");
       engine = factory({ workspaceDir: "/factory" });
@@ -347,4 +353,67 @@ it("limits the wrapper to available history headroom and records skipped if it c
   expect(result.estimatedTokens).toBeLessThanOrEqual(250);
   expect(JSON.stringify(result.messages)).toContain("[truncated]");
   expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("truncated"));
+});
+
+it.each([
+  [false, "cache-ttl", undefined, false],
+  [true, "off", undefined, false],
+  [true, "cache-ttl", false, false],
+  [true, "cache-ttl", true, true],
+  [true, "cache-ttl", undefined, true],
+])("warns only for enabled hard clear conflicts", (enabled, mode, hardClear, warn) => {
+  const { logger, engine } = setup({ compaction: { enabled } }, undefined, {
+    agents: {
+      defaults: {
+        contextPruning: { mode, hardClear: { enabled: hardClear } },
+        compaction: { midTurnPrecheck: { enabled: true } },
+      },
+    },
+  });
+  expect(engine.info.ownsCompaction).toBe(enabled);
+  expect(logger.warn).toHaveBeenCalledTimes(warn ? 1 : 0);
+});
+it("keeps the exact envelope in both loop placements, and reuses it on overflow", async () => {
+  const { engine, add, capture, hook } = setup({ compaction: { enabled: true } });
+  capture();
+  const contributor = vi.fn(async () => ({ ephemeralContext: "memoized" }));
+  add("memo", contributor);
+  const initial = await engine.assemble(params);
+  const envelope = initial.messages[0];
+  expect(envelope).toBeDefined();
+  const tool = { role: "toolResult", toolCallId: "c", content: [] } as any;
+  const call = { role: "assistant", content: [{ type: "toolCall", id: "c" }] } as any;
+  for (const messages of [[envelope], [envelope, call, tool]]) {
+    const loop = await engine.assemble({
+      ...params,
+      prompt: messages.length === 1 ? "ask" : undefined,
+      messages,
+    });
+    expect(loop.messages).toEqual(messages);
+    expect(loop.messages[0]).toBe(envelope);
+  }
+  for (const tail of [tool, call])
+    expect((await engine.assemble({ ...params, messages: [tail] })).messages).toEqual([tail]);
+  expect((await engine.assemble({ ...params, tokenBudget: 1 })).messages).toEqual([]);
+  expect((await engine.assemble(params)).messages[0]).toBe(envelope);
+  expect(contributor).toHaveBeenCalledTimes(1);
+  hook("agent_end", { success: true }, { ...identity, runId: "r1" });
+  await engine.assemble(params);
+  expect(contributor).toHaveBeenCalledTimes(2);
+});
+
+it("expires a fallback memo after 60 seconds and clears it on successful agent end without a run ID", async () => {
+  vi.useFakeTimers();
+  const { engine, add, hook } = setup({ compaction: { enabled: true } });
+  const prepare = vi.fn(async () => null);
+  add("empty", prepare);
+  await engine.assemble(params);
+  await engine.assemble(params);
+  expect(prepare).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(60_000);
+  await engine.assemble(params);
+  expect(prepare).toHaveBeenCalledTimes(2);
+  hook("agent_end", { success: true }, identity);
+  await engine.assemble(params);
+  expect(prepare).toHaveBeenCalledTimes(3);
 });

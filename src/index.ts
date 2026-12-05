@@ -1,3 +1,5 @@
+import { CompactionStore } from "./compaction-state.js";
+import { SelectiveCompactor } from "./compaction-engine.js";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { configSchema, parseConfig } from "./config.js";
 import { getOrCreateTurnContextRegistry } from "./registry.js";
@@ -13,17 +15,33 @@ export default definePluginEntry({
   register(api) {
     const config = parseConfig(api.pluginConfig);
     const lifecycle = new TurnLifecycle(getOrCreateTurnContextRegistry());
+    const pruning = api.config?.agents?.defaults?.contextPruning;
+    if (
+      config.compaction.enabled &&
+      pruning?.mode === "cache-ttl" &&
+      pruning.hardClear?.enabled !== false
+    )
+      api.logger.warn(
+        "context-engine: set agents.defaults.contextPruning.hardClear.enabled to false to preserve selective compaction anchors",
+      );
+    const store = config.compaction.enabled ? new CompactionStore(api.runtime) : undefined;
+    const compactor = store
+      ? new SelectiveCompactor(config.compaction, api.runtime, store)
+      : undefined;
     api.registerContextEngine(
       "context-engine",
-      (ctx) => new UnifiedContextEngine(config, lifecycle, api, ctx.workspaceDir),
+      (ctx) => new UnifiedContextEngine(config, lifecycle, api, ctx.workspaceDir, store, compactor),
     );
     api.on("before_model_resolve", (_event, ctx) => {
       if (config.enabled && !lifecycle.disposed) lifecycle.capture.capture(ctx);
     });
     api.on("agent_end", (event, ctx) => {
-      if (event.success === true && ctx.runId) lifecycle.endRun(ctx.runId);
+      if (event.success === true) lifecycle.endRun(ctx.runId, ctx.sessionId);
     });
-    api.on("session_end", (event) => lifecycle.endSession(event));
+    api.on("session_end", (event) => {
+      store?.evict(event.sessionId);
+      lifecycle.endSession(event);
+    });
     api.agent?.events?.registerAgentEventSubscription?.({
       id: "context-engine:lifecycle",
       streams: ["lifecycle"],
@@ -34,10 +52,13 @@ export default definePluginEntry({
           (event.data.phase === "end" || event.data.phase === "error") &&
           event.data.executionSettled === true
         )
-          lifecycle.endRun(event.runId);
+          lifecycle.endRun(event.runId, event.sessionId);
       },
     });
-    const dispose = () => lifecycle.dispose();
+    const dispose = () => {
+      store?.clear();
+      lifecycle.dispose();
+    };
     api.on("gateway_stop", dispose);
     api.lifecycle?.onDispose?.(dispose);
   },

@@ -1,3 +1,6 @@
+import type { CompactionStore } from "./compaction-state.js";
+import type { SelectiveCompactor } from "./compaction-engine.js";
+import { projectCompactedMessages, isMidTurn } from "./compaction-projection.js";
 import { createHash } from "node:crypto";
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { HarnessContextEngine as ContextEngine } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -7,6 +10,7 @@ import {
   estimateTokens,
   isInternalTurn,
   stripEnvelopes,
+  isEnvelopeMessage,
   MIN_ENVELOPE_CHARS,
 } from "./envelope.js";
 import {
@@ -76,17 +80,8 @@ async function prepare(
 }
 
 export class UnifiedContextEngine implements ContextEngine {
-  readonly info = {
-    id: "context-engine",
-    name: "Unified Context Engine",
-    version: "0.1.0",
-    ownsCompaction: false,
-    transcriptSemantics: {
-      currentTurnFence: "before-current-turn-entry-v1",
-      turnAdvancementIdempotency: "atomic-idempotent-v1",
-    },
-  } as const;
-  readonly compact = delegateCompactionToRuntime;
+  readonly info: ContextEngine["info"];
+  readonly compact: ContextEngine["compact"];
   async ingest() {
     return { ingested: false };
   }
@@ -109,22 +104,62 @@ export class UnifiedContextEngine implements ContextEngine {
     private readonly lifecycle: TurnLifecycle,
     private readonly host: Host,
     private readonly workspaceDir?: string,
-  ) {}
+    private readonly store?: CompactionStore,
+    compactor?: SelectiveCompactor,
+  ) {
+    this.info = {
+      id: "context-engine",
+      name: "Unified Context Engine",
+      version: "0.1.0",
+      ownsCompaction: config.compaction.enabled,
+      transcriptSemantics: {
+        currentTurnFence: "before-current-turn-entry-v1",
+        turnAdvancementIdempotency: "atomic-idempotent-v1",
+      },
+    };
+    this.compact = compactor ? compactor.compact.bind(compactor) : delegateCompactionToRuntime;
+  }
 
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
     let base = { messages: params.messages, estimatedTokens: 0 };
     try {
       const { config, lifecycle } = this;
-      if (!config.enabled || lifecycle.disposed)
-        return { ...base, estimatedTokens: estimateTokens(params.messages) };
-      const messages = stripEnvelopes(params.messages);
-      base = { messages, estimatedTokens: estimateTokens(messages) };
       const { sessionId, sessionKey, tokenBudget } = params;
       const prompt = params.prompt ?? "";
       const run = lifecycle.capture.lookup(params);
+      const promptHash = hashTurnPrompt(prompt);
+      const memoKey = (run?.runId ? "run:" + run.runId : "session:" + sessionId) + ":" + promptHash;
+      const memo =
+        this.store && lifecycle.memo(memoKey, sessionId, run?.runId, params.prompt === undefined);
+      const state =
+        this.store && !lifecycle.disposed
+          ? await this.store.get(sessionId).catch(() => undefined)
+          : undefined;
+      if (lifecycle.disposed || !config.enabled) {
+        const messages = projectCompactedMessages(params.messages, state, params);
+        return { messages, estimatedTokens: estimateTokens(messages) };
+      }
+      const messages = projectCompactedMessages(
+        memo ? params.messages : stripEnvelopes(params.messages),
+        state,
+        params,
+      );
+      base = { messages, estimatedTokens: estimateTokens(messages) };
+      const headroom = tokenBudget === undefined ? Infinity : tokenBudget - base.estimatedTokens;
+      if (memo) {
+        const envelope = memo.envelopeMessage;
+        if (!envelope || messages.some(isEnvelopeMessage) || isMidTurn(messages.at(-1)))
+          return base;
+        const cost = estimateTokens([envelope]);
+        return headroom >= Math.max(cost, config.minHeadroomTokens)
+          ? { messages: [...messages, envelope], estimatedTokens: base.estimatedTokens + cost }
+          : base;
+      }
+      const remember = (message: Params["messages"][number] | null) => {
+        if (this.store) lifecycle.remember(memoKey, sessionId, run?.runId, message);
+      };
       if (run?.trigger !== "memory" && (!prompt.trim() || isInternalTurn(prompt))) return base;
       const assemblyId = lifecycle.nextAssemblyId();
-      const promptHash = hashTurnPrompt(prompt);
       const mark = (contributorId: string, status: Status) =>
         lifecycle.mark({
           contributorId,
@@ -135,13 +170,17 @@ export class UnifiedContextEngine implements ContextEngine {
         });
       const registered = lifecycle.registry.list();
       if (run?.trigger === "memory") {
+        remember(null);
         for (const { id } of registered) mark(id, "skipped");
         return base;
       }
       const contributors = registered.filter((c) => !config.disabledContributors.includes(c.id));
-      if (contributors.length === 0) return base;
-      const headroom = tokenBudget === undefined ? Infinity : tokenBudget - base.estimatedTokens;
+      if (contributors.length === 0) {
+        remember(null);
+        return base;
+      }
       if (headroom < config.minHeadroomTokens || headroom * 4 < MIN_ENVELOPE_CHARS) {
+        remember(null);
         for (const { id } of contributors) mark(id, "skipped");
         this.host.logger.debug?.(JSON.stringify({ assemblyId, reason: "skipped_budget_tight" }));
         return base;
@@ -196,6 +235,7 @@ export class UnifiedContextEngine implements ContextEngine {
           Math.min(config.maxInjectedChars, headroom * 4),
           config.ephemeralCacheOptOut,
         );
+        remember(envelope?.message ?? null);
         if (envelope?.truncated)
           this.host.logger.warn(JSON.stringify({ assemblyId, reason: "truncated" }));
         const data = { assemblyId, durationMs: performance.now() - start, contributors: timings };

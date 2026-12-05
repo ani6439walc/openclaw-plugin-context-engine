@@ -1,0 +1,196 @@
+import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
+import { estimateTokens } from "./envelope.js";
+import type { CompactionConfig } from "./config.js";
+import {
+  protectedSplit,
+  candidates,
+  recentContext,
+  type Candidate,
+} from "./compaction-candidates.js";
+import { scoreCandidates } from "./compaction-decisions.js";
+import { projectCompactedMessages } from "./compaction-projection.js";
+import { readWindow, refreshAnchors } from "./compaction-transcript.js";
+import { type CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
+
+type Params = Parameters<typeof delegateCompactionToRuntime>[0];
+function addAnchors(
+  state: CompactionStateV1,
+  units: Candidate[],
+  boundaryEntryId: string,
+  now: number,
+): CompactionStateV1 {
+  const prunedToolCalls = Object.assign(Object.create(null), state.prunedToolCalls);
+  const prunedToolResults = Object.assign(Object.create(null), state.prunedToolResults);
+  for (const u of units) {
+    if (u.call) prunedToolCalls[u.id] = u.call;
+    if (u.result) prunedToolResults[u.id] = u.result;
+  }
+  return {
+    ...state,
+    revision: state.revision + 1,
+    updatedAtMs: now,
+    boundaryEntryId,
+    prunedToolCalls,
+    prunedToolResults,
+  };
+}
+export class SelectiveCompactor {
+  private readonly active = new Map<string, Promise<unknown>>();
+  constructor(
+    private readonly cfg: CompactionConfig,
+    private readonly runtime: OpenClawPluginApi["runtime"],
+    private readonly store: CompactionStore,
+  ) {}
+  async compact(p: Params): ReturnType<typeof delegateCompactionToRuntime> {
+    const pending = this.active.get(p.sessionId);
+    const operation = (pending ?? Promise.resolve()).catch(() => {}).then(() => this.run(p));
+    this.active.set(p.sessionId, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.active.get(p.sessionId) === operation) this.active.delete(p.sessionId);
+    }
+  }
+  private async run(p: Params): ReturnType<typeof delegateCompactionToRuntime> {
+    p.abortSignal?.throwIfAborted();
+    if (
+      p.runtimeContext?.preflightCompactionTrigger !== "transcript_bytes" &&
+      p.sessionTarget &&
+      typeof this.runtime.decisions?.evaluate === "function"
+    ) {
+      try {
+        const result = await this.select(p);
+        if (result) return result;
+      } catch {
+        p.abortSignal?.throwIfAborted();
+      }
+    }
+    p.abortSignal?.throwIfAborted();
+    if (!this.cfg.fallbackToRuntime)
+      return { ok: false, compacted: false, reason: "jev-not-converged" };
+    const fallback = await delegateCompactionToRuntime(p);
+    if (fallback.ok && fallback.compacted) {
+      const ids = new Set([
+        p.sessionId,
+        fallback.result?.sessionTarget?.sessionId,
+        fallback.result?.sessionId,
+      ]);
+      for (const id of ids) if (id) await this.store.delete(id);
+    }
+    return fallback;
+  }
+  private async select(p: Params) {
+    const { cfg } = this;
+    const agentId = p.agentId ?? p.sessionTarget?.agentId;
+    const target = {
+      agentId,
+      sessionId: p.sessionId,
+      sessionKey: p.sessionKey,
+      storePath: p.sessionTarget?.storePath,
+    };
+    const window = await readWindow(target, p.abortSignal);
+    const existing = await this.store.get(p.sessionId);
+    const now = Date.now();
+    const state: CompactionStateV1 = existing
+      ? refreshAnchors(existing, window.messages)
+      : {
+          version: 1,
+          sessionId: p.sessionId,
+          revision: 0,
+          updatedAtMs: now,
+          boundaryEntryId: "",
+          prunedToolCalls: {},
+          prunedToolResults: {},
+        };
+    if (
+      existing &&
+      JSON.stringify(state) !== JSON.stringify(existing) &&
+      !(await this.store.save(state, p.abortSignal))
+    )
+      return;
+    const raw = window.messages.map((e) => e.message);
+    const projection = { ...p, replayAccounting: true };
+    const projected = projectCompactedMessages(raw, state, projection);
+    const tokensBefore = window.compactionSummaryTokens + estimateTokens(projected);
+    const budget = p.tokenBudget ?? p.runtimeSettings?.limits?.promptTokenBudget;
+    const targetTokens =
+      budget == null ? undefined : Math.floor(budget * cfg.targetUtilizationRatio);
+    const manual = p.runtimeContext?.forceReason === "manual";
+    if (
+      (Object.keys(state.prunedToolResults).length || Object.keys(state.prunedToolCalls).length) &&
+      targetTokens !== undefined &&
+      tokensBefore <= targetTokens &&
+      !manual &&
+      p.runtimeContext?.forceReason !== "overflow"
+    )
+      return {
+        ok: true,
+        compacted: true,
+        reason: "jev-already-bounded",
+        result: {
+          tokensBefore,
+          tokensAfter: tokensBefore,
+          firstKeptEntryId: state.boundaryEntryId,
+          details: { mode: "jev-already-bounded", revision: state.revision },
+        },
+      };
+    const split = protectedSplit(projected, tokensBefore, cfg);
+    const units = candidates(window.messages.slice(0, split), state, cfg, now);
+    if (!units.length) return;
+    const boundary = window.messages[split].entryId;
+    const count = (s: CompactionStateV1) =>
+      window.compactionSummaryTokens + estimateTokens(projectCompactedMessages(raw, s, projection));
+    const optimistic = count(addAnchors(state, units, boundary, now));
+    if (
+      tokensBefore - optimistic < cfg.minReclaimedTokens ||
+      (targetTokens !== undefined && optimistic > targetTokens)
+    )
+      return;
+    const summary = (await getSessionEntryAsync(target).catch(() => undefined))?.activitySummary;
+    const activitySummary =
+      summary?.sessionId === p.sessionId ? summary.text.slice(0, cfg.activitySummaryMaxChars) : "";
+    const started = performance.now();
+    const pruned = await scoreCandidates(
+      this.runtime.decisions,
+      units,
+      activitySummary,
+      recentContext(raw, cfg.recentTurnsContextChars),
+      cfg,
+      agentId,
+      p.abortSignal,
+    );
+    const decisionLatencyMs = Math.round(performance.now() - started);
+    p.abortSignal?.throwIfAborted();
+    const next = addAnchors(state, pruned, boundary, now);
+    const tokensAfter = count(next);
+    const reclaimed = tokensBefore - tokensAfter;
+    if (
+      reclaimed < (manual ? 1 : cfg.minReclaimedTokens) ||
+      (!manual && reclaimed / Math.max(1, tokensBefore) < cfg.minReclaimedRatio) ||
+      (targetTokens !== undefined && tokensAfter > targetTokens) ||
+      !(await this.store.save(next, p.abortSignal))
+    )
+      return;
+    return {
+      ok: true,
+      compacted: true,
+      reason: "jev-selective",
+      result: {
+        tokensBefore,
+        tokensAfter,
+        firstKeptEntryId: boundary,
+        details: {
+          mode: "jev-selective",
+          revision: next.revision,
+          scoredUnits: units.length,
+          prunedToolCalls: pruned.filter((u) => u.call).length,
+          prunedToolResults: pruned.filter((u) => u.result).length,
+          keptVerbatim: units.length - pruned.length,
+          usedActivitySummary: !!activitySummary,
+          decisionLatencyMs,
+        },
+      },
+    };
+  }
+}

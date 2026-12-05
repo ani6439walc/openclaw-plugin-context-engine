@@ -1,0 +1,127 @@
+import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
+import type { CompactionConfig } from "./config.js";
+import { estimateTokens, stripEnvelopes } from "./envelope.js";
+import {
+  argsField,
+  isToolCall,
+  visibleText,
+  replayFingerprint,
+  safeToolName,
+  type Fields,
+} from "./compaction-projection.js";
+import type { CompactionStateV1, PrunedAnchorRecord } from "./compaction-state.js";
+import type { ActiveMessage } from "./compaction-transcript.js";
+
+export function protectedSplit(
+  messages: AgentMessage[],
+  tokensBefore: number,
+  cfg: CompactionConfig,
+) {
+  const budget = Math.min(cfg.keepRecentTokens, tokensBefore * cfg.maxProtectedShare);
+  let split = messages.length,
+    tokens = 0;
+  while (split > 0 && (tokens < budget || messages.length - split < cfg.minProtectedMessages))
+    tokens += estimateTokens([messages[--split]]);
+  // A newly protected call may itself pull other results into the suffix.
+  const calls = new Map<string, number>();
+  for (let i = 0; i < split; i++) {
+    const m = messages[i];
+    if (m.role === "assistant" && Array.isArray(m.content))
+      for (const block of m.content) if (isToolCall(block)) calls.set(block.id, i);
+  }
+  for (let i = messages.length - 1; i >= split; i--) {
+    const m = messages[i] as unknown as Fields;
+    if ((m.role === "tool" || m.role === "toolResult") && typeof m.toolCallId === "string")
+      split = Math.min(split, calls.get(m.toolCallId) ?? split);
+  }
+  return split;
+}
+export interface Candidate {
+  id: string;
+  kind: "toolCall" | "toolResult" | "pair";
+  call?: PrunedAnchorRecord;
+  result?: PrunedAnchorRecord;
+  preview: string;
+  chars: number;
+}
+function preview(s: string, max: number) {
+  if (s.length <= max) return s;
+  const tail = Math.floor(max / 3);
+  return s.slice(0, max - tail - 1) + "…" + s.slice(-tail);
+}
+export function candidates(
+  older: ActiveMessage[],
+  state: CompactionStateV1,
+  cfg: CompactionConfig,
+  now: number,
+) {
+  const units = new Map<string, Candidate>();
+  function add(
+    side: "call" | "result",
+    id: string,
+    entryId: string,
+    name: unknown,
+    body: string,
+    message: Fields,
+    block?: Fields,
+  ) {
+    if (body.length < cfg.minCandidateChars || !entryId || !id.trim()) return;
+    const unit =
+      units.get(id) ??
+      ({
+        id,
+        kind: side === "call" ? "toolCall" : "toolResult",
+        chars: 0,
+        preview: "",
+      } as Candidate);
+    if (unit[side]) return;
+    unit[side] = {
+      entryId,
+      toolName: safeToolName(name),
+      originalChars: body.length,
+      prunedAtMs: now,
+      replayFingerprint: replayFingerprint(message, block),
+    };
+    unit.chars += body.length;
+    unit.preview = preview(
+      [unit.preview, preview(body, cfg.previewChars)].filter(Boolean).join("\n"),
+      cfg.previewChars,
+    );
+    if (unit.call && unit.result) unit.kind = "pair";
+    units.set(id, unit);
+  }
+  for (const { entryId, message } of older) {
+    const m = message as unknown as Fields;
+    if (
+      (m.role === "toolResult" || m.role === "tool") &&
+      typeof m.toolCallId === "string" &&
+      !Object.hasOwn(state.prunedToolResults, m.toolCallId)
+    )
+      add("result", m.toolCallId, entryId, m.toolName, visibleText(m.content), m);
+    if (
+      !cfg.pruneToolCallArgs ||
+      m.role !== "assistant" ||
+      !Array.isArray(m.content) ||
+      (m.phase === "commentary" && !visibleText(m.content).trim())
+    )
+      continue;
+    for (const b of m.content) {
+      if (!isToolCall(b) || "thoughtSignature" in b || Object.hasOwn(state.prunedToolCalls, b.id))
+        continue;
+      add("call", b.id, entryId, b.name, JSON.stringify(b[argsField(b)]) ?? "", m, b);
+    }
+  }
+  return [...units.values()]
+    .sort((a, b) => b.chars - a.chars)
+    .slice(0, Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch));
+}
+export function recentContext(messages: AgentMessage[], limit: number) {
+  let text = "";
+  for (let i = messages.length - 1; i >= 0 && text.length < limit; i--) {
+    const m = messages[i];
+    if ((m.role !== "user" && m.role !== "assistant") || !stripEnvelopes([m]).length) continue;
+    const line = visibleText(m.content).trim();
+    if (line) text = (m.role + ": " + line + "\n" + text).slice(-limit);
+  }
+  return text.trim();
+}

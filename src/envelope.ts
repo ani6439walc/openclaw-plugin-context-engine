@@ -25,18 +25,19 @@ function hasEnvelope(text: string): boolean {
   return start >= 0 && text.includes(CLOSE, start + OPEN.length);
 }
 
-export function stripEnvelopes(messages: AgentMessage[]): AgentMessage[] {
-  return messages.filter((msg) => {
-    if (msg.role !== "user") return true;
-    const text =
-      typeof msg.content === "string"
-        ? msg.content
-        : msg.content
-            .filter((block) => block.type === "text")
-            .map((block) => block.text)
-            .join("");
-    return !hasEnvelope(text);
-  });
+export function isEnvelopeMessage(msg: AgentMessage) {
+  if (msg.role !== "user") return false;
+  const text =
+    typeof msg.content === "string"
+      ? msg.content
+      : msg.content
+          .filter((b) => b.type === "text")
+          .map((b) => b.text)
+          .join("");
+  return hasEnvelope(text);
+}
+export function stripEnvelopes(messages: AgentMessage[]) {
+  return messages.filter((msg) => !isEnvelopeMessage(msg));
 }
 
 export function buildEnvelope(
