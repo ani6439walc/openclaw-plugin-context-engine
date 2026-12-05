@@ -1,0 +1,59 @@
+import { expect, it } from "vitest";
+import { buildEnvelope, stripEnvelopes, estimateTokens } from "./envelope.js";
+import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
+
+function freeze(value: unknown): void {
+  if (value && typeof value === "object") {
+    Object.values(value).forEach(freeze);
+    Object.freeze(value);
+  }
+}
+it.each([false, true])("builds only cloneable frozen JSON, opt-out %s", (optOut) => {
+  const envelope = buildEnvelope([" A ", "B "], 1000, optOut)!;
+  const msg = envelope.message;
+  expect(msg).toEqual({
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: expect.stringMatching(
+          /^<openclaw_turn_context version="1">\n.+\n\nA\n\nB\n<\/openclaw_turn_context>$/s,
+        ),
+      },
+    ],
+    timestamp: expect.any(Number),
+    ...(optOut ? { cacheCheckpoint: false } : {}),
+  });
+  freeze(msg);
+  expect(structuredClone(msg)).toEqual(JSON.parse(JSON.stringify(msg)));
+});
+it("counts the complete envelope towards the cap and preserves UTF-16 code points", () => {
+  for (const cap of [999, 1000]) {
+    const { message, truncated } = buildEnvelope(["😀".repeat(800)], cap, false)!;
+    if (
+      message.role !== "user" ||
+      !Array.isArray(message.content) ||
+      message.content[0].type !== "text"
+    )
+      throw Error();
+    const text = message.content[0].text;
+    expect(truncated).toBe(true);
+    expect(text.isWellFormed()).toBe(true);
+    expect(text.length).toBeLessThanOrEqual(cap);
+    expect(text).toMatch(/\[truncated\]\n<\/openclaw_turn_context>$/);
+  }
+  expect(buildEnvelope([" "], 1000, false)).toBeUndefined();
+});
+it("strips raw and timestamped envelopes from user blocks or strings, preserving other roles", () => {
+  const text =
+    '[Sat 2026-12-05 14:00 GMT+8] <openclaw_turn_context version="1">a</openclaw_turn_context>';
+  const keep: AgentMessage = { role: "user", content: "history", timestamp: 1 };
+  const messages: AgentMessage[] = [
+    keep,
+    { role: "user", content: text, timestamp: 1 },
+    { role: "user", content: [{ type: "text", text }], timestamp: 1 },
+  ];
+  expect(stripEnvelopes(messages)).toEqual([keep]);
+  expect(messages).toHaveLength(3);
+  expect(estimateTokens([keep])).toBe(2);
+});

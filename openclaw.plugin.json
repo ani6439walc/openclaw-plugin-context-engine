@@ -1,0 +1,40 @@
+{
+  "id": "context-engine",
+  "name": "Unified Context Engine",
+  "version": "0.1.0",
+  "kind": "context-engine",
+  "contextEngineIds": ["context-engine"],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": { "type": "boolean", "default": true },
+      "contributorTimeoutMs": {
+        "type": "integer",
+        "minimum": 500,
+        "maximum": 60000,
+        "default": 23000
+      },
+      "totalTimeoutMs": { "type": "integer", "minimum": 500, "maximum": 60000, "default": 25000 },
+      "contributorTimeouts": {
+        "type": "object",
+        "additionalProperties": { "type": "integer", "minimum": 500, "maximum": 60000 },
+        "default": {}
+      },
+      "maxInjectedChars": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 120000,
+        "default": 24000
+      },
+      "minHeadroomTokens": { "type": "integer", "minimum": 0, "maximum": 16000, "default": 512 },
+      "ephemeralCacheOptOut": { "type": "boolean", "default": false },
+      "disabledContributors": {
+        "type": "array",
+        "items": { "type": "string", "minLength": 1 },
+        "default": []
+      },
+      "debugPerfTiming": { "type": "boolean", "default": false }
+    }
+  }
+}
