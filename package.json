@@ -35,6 +35,7 @@
     "format": "prettier --write .",
     "test": "vitest run --maxWorkers=1 --no-file-parallelism",
     "build": "tsc -p tsconfig.build.json",
+    "test:compaction-loader": "node scripts/test-compaction-loader.mjs",
     "test:plugin-loader": "node scripts/test-plugin-loader.mjs"
   },
   "files": [

@@ -8,17 +8,29 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
-      "enabled": { "type": "boolean", "default": true },
+      "enabled": {
+        "type": "boolean",
+        "default": true
+      },
       "contributorTimeoutMs": {
         "type": "integer",
         "minimum": 500,
         "maximum": 60000,
         "default": 23000
       },
-      "totalTimeoutMs": { "type": "integer", "minimum": 500, "maximum": 60000, "default": 25000 },
+      "totalTimeoutMs": {
+        "type": "integer",
+        "minimum": 500,
+        "maximum": 60000,
+        "default": 25000
+      },
       "contributorTimeouts": {
         "type": "object",
-        "additionalProperties": { "type": "integer", "minimum": 500, "maximum": 60000 },
+        "additionalProperties": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 60000
+        },
         "default": {}
       },
       "maxInjectedChars": {
@@ -27,14 +39,131 @@
         "maximum": 120000,
         "default": 24000
       },
-      "minHeadroomTokens": { "type": "integer", "minimum": 0, "maximum": 16000, "default": 512 },
-      "ephemeralCacheOptOut": { "type": "boolean", "default": false },
+      "minHeadroomTokens": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 16000,
+        "default": 512
+      },
+      "ephemeralCacheOptOut": {
+        "type": "boolean",
+        "default": false
+      },
       "disabledContributors": {
         "type": "array",
-        "items": { "type": "string", "minLength": 1 },
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
         "default": []
       },
-      "debugPerfTiming": { "type": "boolean", "default": false }
+      "debugPerfTiming": {
+        "type": "boolean",
+        "default": false
+      },
+      "compaction": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false
+          },
+          "keepRecentTokens": {
+            "type": "integer",
+            "minimum": 4000,
+            "maximum": 120000,
+            "default": 30000
+          },
+          "maxProtectedShare": {
+            "type": "number",
+            "minimum": 0.1,
+            "maximum": 0.85,
+            "default": 0.5
+          },
+          "minProtectedMessages": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 50,
+            "default": 6
+          },
+          "minCandidateChars": {
+            "type": "integer",
+            "minimum": 200,
+            "maximum": 20000,
+            "default": 600
+          },
+          "pruneToolCallArgs": {
+            "type": "boolean",
+            "default": true
+          },
+          "keepThreshold": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 0.95,
+            "default": 0.5
+          },
+          "decisionTimeoutMs": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 30000,
+            "default": 8000
+          },
+          "maxQuestionsPerBatch": {
+            "type": "integer",
+            "minimum": 8,
+            "maximum": 128,
+            "default": 64
+          },
+          "maxBatches": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "default": 4
+          },
+          "minReclaimedTokens": {
+            "type": "integer",
+            "minimum": 500,
+            "maximum": 50000,
+            "default": 4000
+          },
+          "minReclaimedRatio": {
+            "type": "number",
+            "minimum": 0.02,
+            "maximum": 0.5,
+            "default": 0.1
+          },
+          "targetUtilizationRatio": {
+            "type": "number",
+            "minimum": 0.4,
+            "maximum": 0.9,
+            "default": 0.75
+          },
+          "previewChars": {
+            "type": "integer",
+            "minimum": 120,
+            "maximum": 2000,
+            "default": 360
+          },
+          "recentTurnsContextChars": {
+            "type": "integer",
+            "minimum": 500,
+            "maximum": 24000,
+            "default": 6000
+          },
+          "activitySummaryMaxChars": {
+            "type": "integer",
+            "minimum": 200,
+            "maximum": 8000,
+            "default": 2000
+          },
+          "fallbackToRuntime": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "default": {}
+      }
     }
   }
 }

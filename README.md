@@ -1,6 +1,6 @@
 # Unified Context Engine
 
-An OpenClaw 2026.12.1 context engine for plugins that prepare context for a single user turn. It starts contributors together, then appends their results to the model’s working history in priority order. The canonical user message and its persisted `modelPromptProjection` stay free of the temporary context. OpenClaw continues to own compaction and memory flushes.
+An OpenClaw 2026.12.1 context engine for plugins that prepare context for a single user turn. It starts contributors together, then appends their results to the model’s working history in priority order. The canonical user message and its persisted `modelPromptProjection` stay free of the temporary context. By default OpenClaw handles compaction. Selective compaction can be enabled separately.
 
 ## Enable the engine
 
@@ -32,14 +32,14 @@ Validate the merged config with `openclaw config validate`. Inspect the selected
 1. `before_model_resolve` captures available run and session identity. A failed model attempt keeps the capture for failover. Settled runs, ended sessions and plugin disposal release it, with a five-minute expiry backstop.
 2. `assemble()` reads the current prompt and prior history. It skips empty or internal prompts and suppresses registered contributors on memory flushes. A locked model can omit the capture. The engine then derives the agent from the session key and uses the factory workspace. Live activity events requiring a run ID are unavailable on those turns.
 3. Plugins register with `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. A deadline bounds each contribution, including contributors that ignore cancellation. A failed contributor leaves the remaining results usable. The shared attempt ledger allows prompt hooks to yield after a skip, error or timeout.
-4. The engine appends a single `<openclaw_turn_context version="1">` user message to the returned history. A later assembly strips any existing v1 envelope, including a timestamp-prefixed one. Downstream retention and conversation parsers must also recognize the envelope because tool loops and end-of-turn hooks can see it.
+4. The engine appends a single `<openclaw_turn_context version="1">` user message to the returned history. The next turn strips any existing v1 envelope, including a timestamp-prefixed one. Downstream retention and conversation parsers must also recognize the envelope because tool loops and end-of-turn hooks can see it.
 5. OpenClaw requires transcript fencing and atomic turn advancement for durable sessions. The engine reads the host-supplied history prefix and records a SHA-256 digest of each accepted advancement key with a boolean value in the host’s retained `turn-advancement` namespace. One receipt per accepted turn survives restart so a retry can return `duplicate`. Receipt storage grows with the number of accepted turns. Prompt, history and contributor output are never written to that store.
 
 ## Engine settings
 
 | Setting                | Default | Behavior                                                                                                                       |
 | ---------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `enabled`              | `true`  | Set to false to return the original history untouched.                                                                         |
+| `enabled`              | `true`  | Set to false to skip contributor envelopes.                                                                                    |
 | `contributorTimeoutMs` | `23000` | Default contributor deadline, 500–60000 ms.                                                                                    |
 | `totalTimeoutMs`       | `25000` | Assembly deadline, 500–60000 ms and at least the default contributor deadline.                                                 |
 | `contributorTimeouts`  | `{}`    | Individual deadlines by contributor ID, 500–60000 ms, capped at the remaining assembly deadline.                               |
@@ -51,6 +51,14 @@ Validate the merged config with `openclaw config validate`. Inspect the selected
 
 The appended user message can cause OpenClaw’s optional decision-based tool prefilter to retain the full baseline toolset. The automated two-turn check uses a local OpenAI-compatible provider fixture. It does not measure cache performance or exercise Google or Anthropic transport behavior.
 
+## Selective compaction
+
+Set `plugins.entries["context-engine"].config.compaction.enabled` to `true` to let the engine compact tool traffic. Pair it with `agents.defaults.contextPruning.hardClear.enabled: false` when using `cache-ttl`, or use pruning mode `off`. Hard clear can overwrite the retrieval hints.
+
+Older bulky tool calls and results are scored together against recent user/assistant text and the session activity summary. Scores below `keepThreshold` (0.50) replace those bodies with compact anchors in the model's assembled history. Protected recent messages and retained tool data stay verbatim. When a provider rewrites a tool-call ID, the engine uses a SHA-256 fingerprint of the original payload and stable message metadata to find its anchor. Ambiguous replay matches keep the original content. The bounded host store holds anchor metadata only, up to 56 KiB per session and 1,024 sessions. The built-in `sessions_history` tool retrieves a canonical message using its ID with `includeTools=true, limit=1`. OpenClaw 2026.12.1 caps retrieved tool-result text at **4,000 characters**. Sessions without that tool receive a short omission marker. The engine reuses the current turn’s exact envelope through tool calls and retries.
+
+Defaults protect the most recent 30,000 tokens, subject to a 50% share, a six-message minimum, and intact tool pairs. Candidates start at 600 characters. Up to four 64-question batches use the configured Decision model with an 8-second deadline per batch. Automatic compaction must reclaim 4,000 tokens and 10% of the projected window while fitting 75% of the token budget. If selective compaction cannot converge, OpenClaw handles the request. Set `fallbackToRuntime: false` to return an unsuccessful result instead. The [plugin manifest](openclaw.plugin.json) lists the remaining options, defaults and bounds. Disable `compaction.enabled` to resume normal host compaction.
+
 ## Development
 
 ```sh
@@ -59,6 +67,7 @@ pnpm run typecheck
 pnpm run build
 pnpm test
 pnpm run test:plugin-loader
+pnpm run test:compaction-loader
 pnpm exec prettier --check .
 pnpm pack --dry-run
 ```

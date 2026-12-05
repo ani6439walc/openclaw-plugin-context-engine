@@ -1,3 +1,4 @@
+import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 import type { TurnContextRunMetadata } from "./registry.js";
 
 type Identity = Pick<TurnContextRunMetadata, "sessionId" | "sessionKey">;
@@ -80,7 +81,34 @@ export class RunContextCapture {
 
 // A plugin registration can create several workspace engines. Their hooks, ledger
 // ownership and in-flight cancellation all belong to the same registration.
+interface EnvelopeMemo {
+  sessionId: string;
+  runId?: string;
+  envelopeMessage: AgentMessage | null;
+  createdAtMs: number;
+}
 export class TurnLifecycle {
+  private readonly envelopes = new Map<string, EnvelopeMemo>();
+  memo(key: string, sessionId: string, runId: string | undefined, promptMissing: boolean) {
+    const now = Date.now();
+    for (const [k, v] of this.envelopes)
+      if (now - v.createdAtMs >= (v.runId ? TTL_MS : 60_000)) this.envelopes.delete(k);
+    if (!promptMissing) return this.envelopes.get(key);
+    // The non-deferred host loop omits the prompt entirely.
+    return [...this.envelopes.values()].findLast(
+      (v) => v.sessionId === sessionId && v.runId === runId,
+    );
+  }
+  remember(
+    key: string,
+    sessionId: string,
+    runId: string | undefined,
+    envelopeMessage: AgentMessage | null,
+  ) {
+    this.envelopes.set(key, { sessionId, runId, envelopeMessage, createdAtMs: Date.now() });
+    if (this.envelopes.size > MAX_ENTRIES)
+      this.envelopes.delete(this.envelopes.keys().next().value!);
+  }
   readonly capture = new RunContextCapture();
   private readonly active = new Map<AbortController, { sessionId: string; runId?: string }>();
   private readonly attemptedSessions = new Set<string>();
@@ -108,7 +136,10 @@ export class TurnLifecycle {
     if (this.attemptedSessions.size > 512)
       this.attemptedSessions.delete(this.attemptedSessions.values().next().value!);
   }
-  endRun(runId: string) {
+  endRun(runId?: string, sessionId?: string) {
+    for (const [key, memo] of this.envelopes)
+      if (memo.runId ? memo.runId === runId : memo.sessionId === sessionId)
+        this.envelopes.delete(key);
     if (!runId) return;
     this.capture.endRun(runId);
     this.registry.clearAttempts({ runId });
@@ -116,6 +147,8 @@ export class TurnLifecycle {
       if (identity.runId === runId) controller.abort();
   }
   endSession(identity: Identity & { sessionId: string }) {
+    for (const [k, v] of this.envelopes)
+      if (v.sessionId === identity.sessionId) this.envelopes.delete(k);
     this.capture.endSession(identity);
     this.registry.clearAttempts({ sessionId: identity.sessionId });
     this.attemptedSessions.delete(identity.sessionId);
@@ -123,6 +156,7 @@ export class TurnLifecycle {
       if (active.sessionId === identity.sessionId) controller.abort();
   }
   dispose() {
+    this.envelopes.clear();
     this.disposed = true;
     this.capture.clear();
     for (const controller of this.active.keys()) controller.abort();
