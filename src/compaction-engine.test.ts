@@ -106,6 +106,22 @@ it("selectively commits and refreshes stale counts and drifted anchors without a
   }
 });
 it.each([
+  { label: 'top-level reason="manual"', override: { reason: "manual" as const } },
+  { label: 'top-level reason="overflow"', override: { reason: "overflow" as const } },
+  { label: "top-level force=true without reason", override: { force: true } },
+])("bypasses jev-already-bounded for $label", async ({ override }) => {
+  const { engine, evaluate } = setup();
+  const first = await engine.compact(params);
+  expect(first.reason).toBe("jev-selective");
+  expect((await engine.compact(params)).reason).toBe("jev-already-bounded");
+  evaluate.mockClear();
+  evaluate.mockImplementation(async (batch) => answers(batch, 1));
+  fallback.mockClear();
+  const forced = await engine.compact({ ...params, ...override });
+  expect(forced.reason).not.toBe("jev-already-bounded");
+  expect(fallback).toHaveBeenCalledTimes(1);
+});
+it.each([
   "unavailable",
   "missing-runtime",
   "timeout",
