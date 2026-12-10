@@ -110,7 +110,7 @@ export class UnifiedContextEngine implements ContextEngine {
     this.info = {
       id: "context-engine",
       name: "Unified Context Engine",
-      version: "2026.12.2",
+      version: "2026.12.7",
       ownsCompaction: config.compaction.enabled,
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",

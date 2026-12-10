@@ -116,13 +116,14 @@ export class SelectiveCompactor {
     const budget = p.tokenBudget ?? p.runtimeSettings?.limits?.promptTokenBudget;
     const targetTokens =
       budget == null ? undefined : Math.floor(budget * cfg.targetUtilizationRatio);
-    const manual = p.runtimeContext?.forceReason === "manual";
+    const reason = p.reason ?? p.runtimeContext?.forceReason;
+    const manual = reason === "manual" || (reason === undefined && p.force === true);
     if (
       (Object.keys(state.prunedToolResults).length || Object.keys(state.prunedToolCalls).length) &&
       targetTokens !== undefined &&
       tokensBefore <= targetTokens &&
       !manual &&
-      p.runtimeContext?.forceReason !== "overflow"
+      reason !== "overflow"
     )
       return {
         ok: true,
