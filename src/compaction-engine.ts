@@ -96,6 +96,7 @@ export class SelectiveCompactor {
     };
     const window = await readWindow(target, p.abortSignal);
     const existing = await this.store.get(p.sessionId);
+    if (!this.getConfig().enabled) return;
     const now = Date.now();
     const state: CompactionStateV1 = existing
       ? refreshAnchors(existing, window.messages)
@@ -108,12 +109,16 @@ export class SelectiveCompactor {
           prunedToolCalls: {},
           prunedToolResults: {},
         };
+    const assertEnabled = () => {
+      if (!this.getConfig().enabled) throw new Error("Compaction disabled");
+    };
     if (
       existing &&
       JSON.stringify(state) !== JSON.stringify(existing) &&
-      !(await this.store.save(state, p.abortSignal))
+      !(await this.store.save(state, p.abortSignal, assertEnabled))
     )
       return;
+    if (!this.getConfig().enabled) return;
     const raw = window.messages.map((e) => e.message);
     const fingerprintCache = createFingerprintCache();
     const projection = { ...p, replayAccounting: true, fingerprintCache };
@@ -177,9 +182,13 @@ export class SelectiveCompactor {
       reclaimed < (manual ? 1 : cfg.minReclaimedTokens) ||
       (!manual && reclaimed / Math.max(1, tokensBefore) < cfg.minReclaimedRatio) ||
       (targetTokens !== undefined && tokensAfter > targetTokens) ||
-      !(await this.store.save(next, p.abortSignal))
+      !(await this.store.save(next, p.abortSignal, assertEnabled))
     )
       return;
+    if (!this.getConfig().enabled) {
+      await this.store.delete(p.sessionId).catch(() => {});
+      return;
+    }
     return {
       ok: true,
       compacted: true,

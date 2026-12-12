@@ -118,15 +118,15 @@ export class UnifiedContextEngine implements ContextEngine {
           return true;
         }
         const bounded = this.getReceiptsStore();
-        const existingBounded =
-          typeof bounded.entries === "function" ? (await bounded.entries()).length : 0;
-        const budget = Math.max(0, TURN_ADVANCEMENT_MAX_ENTRIES - existingBounded);
-        const newest = rows
-          .slice()
+        const existingRows = typeof bounded.entries === "function" ? await bounded.entries() : [];
+        const existingKeys = new Set(existingRows.map((row) => row.key));
+        const budget = Math.max(0, TURN_ADVANCEMENT_MAX_ENTRIES - existingKeys.size);
+        const missing = rows
+          .filter((row) => !existingKeys.has(row.key))
           .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
           .slice(0, budget)
           .reverse();
-        for (const row of newest) {
+        for (const row of missing) {
           await bounded.registerIfAbsent(row.key, row.value ?? true);
         }
         // Delete only the snapshotted keys in bounded chunks so concurrent writes are preserved.
@@ -164,26 +164,25 @@ export class UnifiedContextEngine implements ContextEngine {
     NonNullable<ContextEngine["commitTurn"]>
   > {
     // The host retries durable advancement even across process restarts. Store only a receipt.
-    const migrated = await this.migrateLegacyReceipts();
+    await this.migrateLegacyReceipts();
     const receipts = this.getReceiptsStore();
     const key = createHash("sha256").update(advancementKey).digest("hex");
     if (typeof receipts.lookup === "function") {
       const alreadyBounded = await receipts.lookup(key);
       if (alreadyBounded !== undefined) return { status: "duplicate" };
     }
-    if (!migrated) {
-      // Do not swallow lookup errors: if legacy status is unknown, let the host outbox retry
-      // rather than falsely acknowledging an already-accepted turn as "committed".
-      const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
-        namespace: "turn-advancement",
-        retention: "retained",
-      });
-      if (typeof legacy.lookup === "function") {
-        const existing = await legacy.lookup(key);
-        if (existing !== undefined) {
-          await receipts.registerIfAbsent(key, true);
-          return { status: "duplicate" };
-        }
+    // Always consult legacy retained receipts on a bounded miss so a late legacy writer or
+    // deferred migration can never cause a duplicate turn to be reported as "committed".
+    // Propagate lookup errors so the host outbox retries when legacy state is unknown.
+    const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
+      namespace: "turn-advancement",
+      retention: "retained",
+    });
+    if (typeof legacy.lookup === "function") {
+      const existing = await legacy.lookup(key);
+      if (existing !== undefined) {
+        await receipts.registerIfAbsent(key, true);
+        return { status: "duplicate" };
       }
     }
     const created = await receipts.registerIfAbsent(key, true);

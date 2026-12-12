@@ -59,7 +59,7 @@ export class CompactionStore {
       });
     return this.remember(id, pending);
   }
-  async save(state: CompactionStateV1, signal?: AbortSignal) {
+  async save(state: CompactionStateV1, signal?: AbortSignal, assertCurrent?: () => void) {
     // The host accepts ordinary JSON objects only, including for ID-indexed records.
     const value = {
       ...state,
@@ -68,8 +68,12 @@ export class CompactionStore {
     };
     if (Buffer.byteLength(JSON.stringify(value)) > MAX_STATE_BYTES) return false;
     signal?.throwIfAborted();
+    assertCurrent?.();
     await this.open().register(stateKey(state.sessionId), value, {
-      assertCurrent: () => signal?.throwIfAborted(),
+      assertCurrent: () => {
+        signal?.throwIfAborted();
+        assertCurrent?.();
+      },
     });
     this.remember(state.sessionId, Promise.resolve(value));
     return true;
