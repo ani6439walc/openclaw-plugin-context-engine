@@ -80,8 +80,8 @@ const server = createServer(async (req, res) => {
   const activePromptText = JSON.stringify(body.messages?.at(-1) ?? "");
   const isCompactionSummaryRequest =
     !call &&
-    (phase === "FALLBACK" ||
-      (activePromptText.includes("## Goal") && activePromptText.includes("## Exact identifiers")));
+    activePromptText.includes("## Goal") &&
+    activePromptText.includes("## Exact identifiers");
   if (isCompactionSummaryRequest) summaryRequestsObserved++;
   const delta = call
     ? {
@@ -415,8 +415,13 @@ try {
   writeFileSync(env.FIXTURE_UNAVAILABLE, "1");
   phase = "FALLBACK";
   step = 0;
+  const beforeFallbackSummaries = summaryRequestsObserved;
   const fallback = await compact();
   assert.ok(fallback.compacted, JSON.stringify(fallback));
+  assert.ok(
+    summaryRequestsObserved > beforeFallbackSummaries,
+    "expected native checkpoint summary request during FALLBACK",
+  );
   assert.ok(events().some((e) => e.type === "decision" && e.unavailable));
   assert.equal(states().length, 0);
   rmSync(env.FIXTURE_UNAVAILABLE);
@@ -425,15 +430,23 @@ try {
   await turn("TEXT", "text only ".repeat(1600), textKey);
   await turn("TEXTTAIL", "recent ".repeat(1600), textKey);
   const beforeText = decisionCount();
+  const beforeTextSummaries = summaryRequestsObserved;
   const textFallback = await compact(textKey);
   assert.ok(textFallback.compacted);
+  assert.ok(
+    summaryRequestsObserved > beforeTextSummaries,
+    "expected native checkpoint summary request during text fallback",
+  );
   assert.equal(decisionCount(), beforeText);
   const byteKey = key + "-bytes";
   await turn("BYTES", "", byteKey);
   await turn("BYTESTAIL", "recent ".repeat(2000), byteKey);
   assert.equal((await compact(byteKey)).result?.details?.mode, "jev-selective");
   assert.equal(states().length, 1);
-  // Control turn without maxActiveTranscriptBytes: older retained tool output is still sent.
+  // Cold-restart control without maxActiveTranscriptBytes: older retained tool output is still sent.
+  gateway.kill("SIGTERM");
+  await exit;
+  await startFixtureGateway();
   const [unbounded] = await turn("UNBOUNDED", "", byteKey);
   const unboundedWire = JSON.stringify(unbounded);
   assert.match(unboundedWire, /KEEP-RESULT/);
@@ -443,20 +456,21 @@ try {
   config.agents.defaults.compaction.maxActiveTranscriptBytes = 1;
   writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config), { mode: 0o600 });
   await startFixtureGateway();
-  // OpenClaw 2026.12.10 enforces maxActiveTranscriptBytes at assembly time via
-  // boundContextEngineAssembly: older history is trimmed while the current turn is preserved.
+  // Same cold-restart condition with maxActiveTranscriptBytes=1: boundContextEngineAssembly
+  // trims older history while preserving the current turn.
   const [bounded] = await turn("BOUNDED", "", byteKey);
   const boundedWire = JSON.stringify(bounded);
   assert.ok(!/KEEP-RESULT/.test(boundedWire), "maxActiveTranscriptBytes must trim older history");
   assert.match(boundedWire, /PHASE-BOUNDED/);
   // A follow-up manual compact falls back to native runtime compaction and clears saved state.
+  const beforeByteSummaries = summaryRequestsObserved;
   const byteFallback = await compact(byteKey);
   assert.ok(byteFallback.compacted);
-  assert.equal(states().length, 0);
   assert.ok(
-    summaryRequestsObserved >= 3,
-    `expected >=3 checkpoint summary requests, got ${summaryRequestsObserved}`,
+    summaryRequestsObserved > beforeByteSummaries,
+    "expected native checkpoint summary request during post-cap compact",
   );
+  assert.equal(states().length, 0);
   console.log(
     JSON.stringify({
       modelCalls: one.length,
