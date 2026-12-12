@@ -1,7 +1,7 @@
 import { CompactionStore } from "./compaction-state.js";
 import { SelectiveCompactor } from "./compaction-engine.js";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { configSchema, parseConfig } from "./config.js";
+import { configSchema, createConfigReader } from "./config.js";
 import { getOrCreateTurnContextRegistry } from "./registry.js";
 import { TurnLifecycle } from "./run-context-capture.js";
 import { UnifiedContextEngine } from "./engine.js";
@@ -13,27 +13,29 @@ export default definePluginEntry({
   kind: "context-engine",
   configSchema,
   register(api) {
-    const config = parseConfig(api.pluginConfig);
+    const readConfig = createConfigReader(api);
+    const initialConfig = readConfig();
     const lifecycle = new TurnLifecycle(getOrCreateTurnContextRegistry());
     const pruning = api.config?.agents?.defaults?.contextPruning;
     if (
-      config.compaction.enabled &&
+      initialConfig.compaction.enabled &&
       pruning?.mode === "cache-ttl" &&
       pruning.hardClear?.enabled !== false
     )
       api.logger.warn(
         "context-engine: set agents.defaults.contextPruning.hardClear.enabled to false to preserve selective compaction anchors",
       );
-    const store = config.compaction.enabled ? new CompactionStore(api.runtime) : undefined;
+    const store = initialConfig.compaction.enabled ? new CompactionStore(api.runtime) : undefined;
     const compactor = store
-      ? new SelectiveCompactor(config.compaction, api.runtime, store)
+      ? new SelectiveCompactor(() => readConfig().compaction, api.runtime, store, api.logger)
       : undefined;
     api.registerContextEngine(
       "context-engine",
-      (ctx) => new UnifiedContextEngine(config, lifecycle, api, ctx.workspaceDir, store, compactor),
+      (ctx) =>
+        new UnifiedContextEngine(readConfig, lifecycle, api, ctx.workspaceDir, store, compactor),
     );
     api.on("before_model_resolve", (_event, ctx) => {
-      if (config.enabled && !lifecycle.disposed) lifecycle.capture.capture(ctx);
+      if (readConfig().enabled && !lifecycle.disposed) lifecycle.capture.capture(ctx);
     });
     api.on("agent_end", (event, ctx) => {
       if (event.success === true) lifecycle.endRun(ctx.runId, ctx.sessionId);

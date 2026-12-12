@@ -9,7 +9,7 @@ import {
   type Candidate,
 } from "./compaction-candidates.js";
 import { scoreCandidates } from "./compaction-decisions.js";
-import { projectCompactedMessages } from "./compaction-projection.js";
+import { createFingerprintCache, projectCompactedMessages } from "./compaction-projection.js";
 import { readWindow, refreshAnchors } from "./compaction-transcript.js";
 import { type CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
 
@@ -37,11 +37,15 @@ function addAnchors(
 }
 export class SelectiveCompactor {
   private readonly active = new Map<string, Promise<unknown>>();
+  private readonly getConfig: () => CompactionConfig;
   constructor(
-    private readonly cfg: CompactionConfig,
+    cfg: CompactionConfig | (() => CompactionConfig),
     private readonly runtime: OpenClawPluginApi["runtime"],
     private readonly store: CompactionStore,
-  ) {}
+    private readonly logger?: Pick<OpenClawPluginApi["logger"], "warn">,
+  ) {
+    this.getConfig = typeof cfg === "function" ? cfg : () => cfg;
+  }
   async compact(p: Params): ReturnType<typeof delegateCompactionToRuntime> {
     const pending = this.active.get(p.sessionId);
     const operation = (pending ?? Promise.resolve()).catch(() => {}).then(() => this.run(p));
@@ -54,20 +58,23 @@ export class SelectiveCompactor {
   }
   private async run(p: Params): ReturnType<typeof delegateCompactionToRuntime> {
     p.abortSignal?.throwIfAborted();
+    const cfg = this.getConfig();
     if (
+      cfg.enabled &&
       p.runtimeContext?.preflightCompactionTrigger !== "transcript_bytes" &&
       p.sessionTarget &&
       typeof this.runtime.decisions?.evaluate === "function"
     ) {
       try {
-        const result = await this.select(p);
+        const result = await this.select(p, cfg);
         if (result) return result;
       } catch {
         p.abortSignal?.throwIfAborted();
       }
     }
     p.abortSignal?.throwIfAborted();
-    if (!this.cfg.fallbackToRuntime)
+    const latestCfg = this.getConfig();
+    if (latestCfg.enabled && !latestCfg.fallbackToRuntime)
       return { ok: false, compacted: false, reason: "jev-not-converged" };
     const fallback = await delegateCompactionToRuntime(p);
     if (fallback.ok && fallback.compacted) {
@@ -80,8 +87,7 @@ export class SelectiveCompactor {
     }
     return fallback;
   }
-  private async select(p: Params) {
-    const { cfg } = this;
+  private async select(p: Params, cfg: CompactionConfig) {
     const agentId = p.agentId ?? p.sessionTarget?.agentId;
     const target = {
       agentId,
@@ -91,6 +97,7 @@ export class SelectiveCompactor {
     };
     const window = await readWindow(target, p.abortSignal);
     const existing = await this.store.get(p.sessionId);
+    if (!this.getConfig().enabled) return;
     const now = Date.now();
     const state: CompactionStateV1 = existing
       ? refreshAnchors(existing, window.messages)
@@ -103,14 +110,19 @@ export class SelectiveCompactor {
           prunedToolCalls: {},
           prunedToolResults: {},
         };
+    const assertEnabled = () => {
+      if (!this.getConfig().enabled) throw new Error("Compaction disabled");
+    };
     if (
       existing &&
       JSON.stringify(state) !== JSON.stringify(existing) &&
-      !(await this.store.save(state, p.abortSignal))
+      !(await this.store.save(state, p.abortSignal, assertEnabled))
     )
       return;
+    if (!this.getConfig().enabled) return;
     const raw = window.messages.map((e) => e.message);
-    const projection = { ...p, replayAccounting: true };
+    const fingerprintCache = createFingerprintCache();
+    const projection = { ...p, replayAccounting: true, fingerprintCache };
     const projected = projectCompactedMessages(raw, state, projection);
     const tokensBefore = window.compactionSummaryTokens + estimateTokens(projected);
     const budget = p.tokenBudget ?? p.runtimeSettings?.limits?.promptTokenBudget;
@@ -137,7 +149,7 @@ export class SelectiveCompactor {
         },
       };
     const split = protectedSplit(projected, tokensBefore, cfg);
-    const units = candidates(window.messages.slice(0, split), state, cfg, now);
+    const units = candidates(window.messages.slice(0, split), state, cfg, now, fingerprintCache);
     if (!units.length) return;
     const boundary = window.messages[split].entryId;
     const count = (s: CompactionStateV1) =>
@@ -163,6 +175,7 @@ export class SelectiveCompactor {
     );
     const decisionLatencyMs = Math.round(performance.now() - started);
     p.abortSignal?.throwIfAborted();
+    if (!this.getConfig().enabled) return;
     const next = addAnchors(state, pruned, boundary, now);
     const tokensAfter = count(next);
     const reclaimed = tokensBefore - tokensAfter;
@@ -170,9 +183,24 @@ export class SelectiveCompactor {
       reclaimed < (manual ? 1 : cfg.minReclaimedTokens) ||
       (!manual && reclaimed / Math.max(1, tokensBefore) < cfg.minReclaimedRatio) ||
       (targetTokens !== undefined && tokensAfter > targetTokens) ||
-      !(await this.store.save(next, p.abortSignal))
+      !(await this.store.save(next, p.abortSignal, assertEnabled))
     )
       return;
+    if (!this.getConfig().enabled) {
+      // Roll back the undelivered revision inside the per-session queue without the caller's
+      // abortSignal so simultaneous cancellation + disable cannot skip rollback.
+      try {
+        const restored = existing ? await this.store.save(state) : false;
+        if (!restored) await this.store.delete(p.sessionId);
+      } catch (error) {
+        this.store.evict(p.sessionId);
+        this.logger?.warn(
+          `context-engine: failed rolling back undelivered compaction revision ${next.revision} for session ${p.sessionId}: ${String(error)}`,
+        );
+        throw error;
+      }
+      return;
+    }
     return {
       ok: true,
       compacted: true,

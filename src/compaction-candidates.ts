@@ -1,6 +1,6 @@
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 import type { CompactionConfig } from "./config.js";
-import { estimateTokens, stripEnvelopes } from "./envelope.js";
+import { estimateTokens, isEnvelopeMessage } from "./envelope.js";
 import {
   argsField,
   isToolCall,
@@ -8,6 +8,7 @@ import {
   replayFingerprint,
   safeToolName,
   type Fields,
+  type FingerprintCache,
 } from "./compaction-projection.js";
 import type { CompactionStateV1, PrunedAnchorRecord } from "./compaction-state.js";
 import type { ActiveMessage } from "./compaction-transcript.js";
@@ -54,6 +55,7 @@ export function candidates(
   state: CompactionStateV1,
   cfg: CompactionConfig,
   now: number,
+  fingerprintCache?: FingerprintCache,
 ) {
   const units = new Map<string, Candidate>();
   function add(
@@ -80,7 +82,7 @@ export function candidates(
       toolName: safeToolName(name),
       originalChars: body.length,
       prunedAtMs: now,
-      replayFingerprint: replayFingerprint(message, block),
+      replayFingerprint: replayFingerprint(message, block, fingerprintCache),
     };
     unit.chars += body.length;
     unit.preview = preview(
@@ -116,12 +118,16 @@ export function candidates(
     .slice(0, Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch));
 }
 export function recentContext(messages: AgentMessage[], limit: number) {
-  let text = "";
-  for (let i = messages.length - 1; i >= 0 && text.length < limit; i--) {
+  const parts: string[] = [];
+  let total = 0;
+  for (let i = messages.length - 1; i >= 0 && total < limit; i--) {
     const m = messages[i];
-    if ((m.role !== "user" && m.role !== "assistant") || !stripEnvelopes([m]).length) continue;
+    if ((m.role !== "user" && m.role !== "assistant") || isEnvelopeMessage(m)) continue;
     const line = visibleText(m.content).trim();
-    if (line) text = (m.role + ": " + line + "\n" + text).slice(-limit);
+    if (!line) continue;
+    const entry = m.role + ": " + line;
+    parts.push(entry);
+    total += entry.length + 1;
   }
-  return text.trim();
+  return parts.reverse().join("\n").slice(-limit).trim();
 }

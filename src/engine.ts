@@ -4,6 +4,7 @@ import { projectCompactedMessages, isMidTurn } from "./compaction-projection.js"
 import { createHash } from "node:crypto";
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { HarnessContextEngine as ContextEngine } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { raceAbort } from "./abort.js";
 import type { EngineConfig } from "./config.js";
 import {
   buildEnvelope,
@@ -32,6 +33,19 @@ type Status = TurnContextAttemptRecord["status"];
 type Prepared = { status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
 
+const TURN_ADVANCEMENT_MAX_ENTRIES = 8192;
+const TURN_ADVANCEMENT_TTL_MS = 7 * 86_400_000;
+
+function openReceiptsStore(host: Host) {
+  return host.runtime.state.openKeyedStoreV2<boolean>({
+    namespace: "turn-advancement",
+    retention: "bounded",
+    maxEntries: TURN_ADVANCEMENT_MAX_ENTRIES,
+    overflowPolicy: "evict-oldest",
+    defaultTtlMs: TURN_ADVANCEMENT_TTL_MS,
+  });
+}
+
 async function prepare(
   contributor: TurnContextContributor,
   request: Omit<TurnContextRequest, "signal" | "budgetMs">,
@@ -43,17 +57,10 @@ async function prepare(
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), budgetMs);
   const signal = AbortSignal.any([assemblySignal, timeout.signal]);
-  let rejectAbort: () => void;
-  const aborted = new Promise<never>((_, reject) => {
-    rejectAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", rejectAbort, { once: true });
-  });
   try {
-    signal.throwIfAborted();
-    const result = await Promise.race([
-      aborted,
-      (async () => contributor.prepareTurnContext({ ...request, signal, budgetMs }))(),
-    ]);
+    const result = await raceAbort(signal, () =>
+      Promise.resolve(contributor.prepareTurnContext({ ...request, signal, budgetMs })),
+    );
     if (performance.now() - started > budgetMs) {
       timeout.abort();
       return { status: "timeout", durationMs: performance.now() - started };
@@ -75,43 +82,124 @@ async function prepare(
     };
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener("abort", rejectAbort!);
   }
 }
 
 export class UnifiedContextEngine implements ContextEngine {
   readonly info: ContextEngine["info"];
   readonly compact: ContextEngine["compact"];
+  private readonly getConfig: () => EngineConfig;
+  private receiptsStore?: ReturnType<typeof openReceiptsStore>;
   async ingest() {
     return { ingested: false };
   }
-  async commitTurn({
+  private getReceiptsStore() {
+    return (this.receiptsStore ??= openReceiptsStore(this.host));
+  }
+  private async migrateLegacyReceipts(): Promise<boolean> {
+    if (this.lifecycle.legacyReceiptsMigrated) return true;
+    try {
+      const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
+        namespace: "turn-advancement",
+        retention: "retained",
+      });
+      if (typeof legacy.entries !== "function") {
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
+      }
+      const rows = await legacy.entries();
+      if (!rows.length) {
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
+      }
+      const bounded = this.getReceiptsStore();
+      const existingRows = typeof bounded.entries === "function" ? await bounded.entries() : [];
+      const existingKeys = new Set(existingRows.map((row) => row.key));
+      const budget = Math.max(0, TURN_ADVANCEMENT_MAX_ENTRIES - existingKeys.size);
+      const missing = rows
+        .filter((row) => !existingKeys.has(row.key))
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+        .slice(0, budget)
+        .reverse();
+      for (const row of missing) {
+        await bounded.registerIfAbsent(row.key, row.value ?? true);
+      }
+      // Delete only the snapshotted keys in bounded chunks so concurrent writes are preserved.
+      const keys = rows.map((row) => row.key);
+      if (typeof legacy.deleteKeys === "function") {
+        for (let i = 0; i < keys.length; i += 1000) {
+          await legacy.deleteKeys(keys.slice(i, i + 1000));
+        }
+      } else if (typeof legacy.delete === "function") {
+        for (const k of keys) await legacy.delete(k);
+      }
+      const remaining = await legacy.entries();
+      if (remaining.length === 0) {
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
+      }
+      return false;
+    } catch (error) {
+      this.host.logger.warn(
+        `context-engine: legacy turn-advancement migration deferred: ${String(error)}`,
+      );
+      return false;
+    }
+  }
+  private async commitTurnSerial(
+    advancementKey: string,
+  ): ReturnType<NonNullable<ContextEngine["commitTurn"]>> {
+    // The host retries durable advancement even across process restarts. Store only a receipt.
+    await this.migrateLegacyReceipts();
+    const receipts = this.getReceiptsStore();
+    const key = createHash("sha256").update(advancementKey).digest("hex");
+    if (typeof receipts.lookup === "function") {
+      const alreadyBounded = await receipts.lookup(key);
+      if (alreadyBounded !== undefined) return { status: "duplicate" };
+    }
+    // Always consult legacy retained receipts on a bounded miss without writing back to bounded
+    // (avoiding evicting newer bounded receipts on retry). Propagate lookup errors so outbox retries.
+    const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
+      namespace: "turn-advancement",
+      retention: "retained",
+    });
+    if (typeof legacy.lookup === "function") {
+      const existing = await legacy.lookup(key);
+      if (existing !== undefined) return { status: "duplicate" };
+    }
+    const created = await receipts.registerIfAbsent(key, true);
+    return { status: created ? "committed" : "duplicate" };
+  }
+  commitTurn({
     advancementKey,
   }: Pick<Parameters<NonNullable<ContextEngine["commitTurn"]>>[0], "advancementKey">): ReturnType<
     NonNullable<ContextEngine["commitTurn"]>
   > {
-    // The host retries durable advancement even across process restarts. Store only a receipt.
-    const receipts = this.host.runtime.state.openKeyedStoreV2<boolean>({
-      namespace: "turn-advancement",
-      retention: "retained",
-    });
-    const key = createHash("sha256").update(advancementKey).digest("hex");
-    const created = await receipts.registerIfAbsent(key, true);
-    return { status: created ? "committed" : "duplicate" };
+    // Serialize migration and receipt commits per registration so retries and imports cannot interleave.
+    const run = this.lifecycle.receiptQueue
+      .catch(() => {})
+      .then(() => this.commitTurnSerial(advancementKey));
+    this.lifecycle.receiptQueue = run;
+    return run;
   }
   constructor(
-    private readonly config: EngineConfig,
+    config: EngineConfig | (() => EngineConfig),
     private readonly lifecycle: TurnLifecycle,
     private readonly host: Host,
     private readonly workspaceDir?: string,
     private readonly store?: CompactionStore,
     compactor?: SelectiveCompactor,
   ) {
+    this.getConfig = typeof config === "function" ? config : () => config;
+    const hasCompactor = Boolean(compactor);
+    const getConfig = this.getConfig;
     this.info = {
       id: "context-engine",
       name: "Unified Context Engine",
       version: "2026.12.7",
-      ownsCompaction: config.compaction.enabled,
+      get ownsCompaction() {
+        return hasCompactor && getConfig().compaction.enabled;
+      },
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
         turnAdvancementIdempotency: "atomic-idempotent-v1",
@@ -123,16 +211,16 @@ export class UnifiedContextEngine implements ContextEngine {
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
     let base = { messages: params.messages, estimatedTokens: 0 };
     try {
-      const { config, lifecycle } = this;
+      const config = this.getConfig();
+      const { lifecycle } = this;
       const { sessionId, sessionKey, tokenBudget } = params;
       const prompt = params.prompt ?? "";
       const run = lifecycle.capture.lookup(params);
       const promptHash = hashTurnPrompt(prompt);
       const memoKey = (run?.runId ? "run:" + run.runId : "session:" + sessionId) + ":" + promptHash;
-      const memo =
-        this.store && lifecycle.memo(memoKey, sessionId, run?.runId, params.prompt === undefined);
+      const memo = lifecycle.memo(memoKey, sessionId, run?.runId, params.prompt === undefined);
       const state =
-        this.store && !lifecycle.disposed
+        this.store && config.compaction.enabled && !lifecycle.disposed
           ? await this.store.get(sessionId).catch(() => undefined)
           : undefined;
       if (lifecycle.disposed || !config.enabled) {
@@ -156,7 +244,7 @@ export class UnifiedContextEngine implements ContextEngine {
           : base;
       }
       const remember = (message: Params["messages"][number] | null) => {
-        if (this.store) lifecycle.remember(memoKey, sessionId, run?.runId, message);
+        lifecycle.remember(memoKey, sessionId, run?.runId, message);
       };
       if (run?.trigger !== "memory" && (!prompt.trim() || isInternalTurn(prompt))) return base;
       const assemblyId = lifecycle.nextAssemblyId();
@@ -180,7 +268,6 @@ export class UnifiedContextEngine implements ContextEngine {
         return base;
       }
       if (headroom < config.minHeadroomTokens || headroom * 4 < MIN_ENVELOPE_CHARS) {
-        remember(null);
         for (const { id } of contributors) mark(id, "skipped");
         this.host.logger.debug?.(JSON.stringify({ assemblyId, reason: "skipped_budget_tight" }));
         return base;

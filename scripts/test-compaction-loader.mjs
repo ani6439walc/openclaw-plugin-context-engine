@@ -181,7 +181,7 @@ try {
   symlinkSync(join(root, "node_modules"), join(home, "node_modules"), "dir");
   for (const f of ["dist", "package.json", "openclaw.plugin.json"])
     cpSync(join(root, f), join(installed, f), { recursive: true });
-  cpSync(join(root, "dist/src/registry.js"), join(fixture, "registry.js"));
+  cpSync(join(root, "dist/registry.js"), join(fixture, "registry.js"));
   cpSync(join(root, "scripts/compaction-fixture.mjs"), join(fixture, "index.js"));
   writeFileSync(
     join(fixture, "package.json"),

@@ -115,7 +115,7 @@ try {
     }),
   );
   cpSync(join(root, "scripts/fixture.mjs"), join(fixture, "index.js"));
-  cpSync(join(root, "dist/src/registry.js"), join(fixture, "registry.js"));
+  cpSync(join(root, "dist/registry.js"), join(fixture, "registry.js"));
   const config = {
     agents: {
       defaults: {

@@ -86,18 +86,28 @@ interface EnvelopeMemo {
   runId?: string;
   envelopeMessage: AgentMessage | null;
   createdAtMs: number;
+  lastAccessedAtMs: number;
 }
 export class TurnLifecycle {
   private readonly envelopes = new Map<string, EnvelopeMemo>();
+  legacyReceiptsMigrated = false;
+  receiptQueue: Promise<unknown> = Promise.resolve();
   memo(key: string, sessionId: string, runId: string | undefined, promptMissing: boolean) {
     const now = Date.now();
-    for (const [k, v] of this.envelopes)
-      if (now - v.createdAtMs >= (v.runId ? TTL_MS : 60_000)) this.envelopes.delete(k);
-    if (!promptMissing) return this.envelopes.get(key);
-    // The non-deferred host loop omits the prompt entirely.
-    return [...this.envelopes.values()].findLast(
-      (v) => v.sessionId === sessionId && v.runId === runId,
-    );
+    for (const [k, v] of this.envelopes) {
+      const expired = v.runId
+        ? now - v.createdAtMs >= TTL_MS
+        : now - v.lastAccessedAtMs >= 60_000 || now - v.createdAtMs >= TTL_MS;
+      if (expired) this.envelopes.delete(k);
+    }
+    const hit = !promptMissing
+      ? this.envelopes.get(key)
+      : // The non-deferred host loop omits the prompt entirely.
+        [...this.envelopes.values()].findLast(
+          (v) => v.sessionId === sessionId && v.runId === runId,
+        );
+    if (hit) hit.lastAccessedAtMs = now;
+    return hit;
   }
   remember(
     key: string,
@@ -105,7 +115,15 @@ export class TurnLifecycle {
     runId: string | undefined,
     envelopeMessage: AgentMessage | null,
   ) {
-    this.envelopes.set(key, { sessionId, runId, envelopeMessage, createdAtMs: Date.now() });
+    const now = Date.now();
+    this.envelopes.delete(key);
+    this.envelopes.set(key, {
+      sessionId,
+      runId,
+      envelopeMessage,
+      createdAtMs: now,
+      lastAccessedAtMs: now,
+    });
     if (this.envelopes.size > MAX_ENTRIES)
       this.envelopes.delete(this.envelopes.keys().next().value!);
   }

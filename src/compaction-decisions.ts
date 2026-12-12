@@ -3,8 +3,12 @@ import type {
   DecisionQuestion,
   DecisionRuntimeV1,
 } from "openclaw/plugin-sdk/decisions";
+import { raceAbort } from "./abort.js";
 import type { Candidate } from "./compaction-candidates.js";
 import type { CompactionConfig } from "./config.js";
+
+const MAX_BATCH_BYTES = 512 * 1024;
+const MAX_BATCH_NODES = 10_000;
 
 function nodeCount(value: unknown): number {
   return value && typeof value === "object"
@@ -12,7 +16,9 @@ function nodeCount(value: unknown): number {
     : 1;
 }
 function fits(batch: DecisionBatch) {
-  return Buffer.byteLength(JSON.stringify(batch)) < 512 * 1024 && nodeCount(batch) < 10_000;
+  return (
+    Buffer.byteLength(JSON.stringify(batch)) < MAX_BATCH_BYTES && nodeCount(batch) < MAX_BATCH_NODES
+  );
 }
 export async function scoreCandidates(
   runtime: DecisionRuntimeV1,
@@ -29,8 +35,14 @@ export async function scoreCandidates(
     activitySummary,
     recentTurns,
   };
+  const emptyBatch: DecisionBatch = { state, questions: {} };
+  const baseBytes = Buffer.byteLength(JSON.stringify(emptyBatch));
+  const baseNodes = nodeCount(emptyBatch);
   const batches: DecisionBatch[] = [];
   let questions: Record<string, DecisionQuestion> = {};
+  let questionCount = 0;
+  let batchBytes = baseBytes;
+  let batchNodes = baseNodes;
   for (const [index, unit] of units.entries()) {
     const key = "item" + index;
     const question: DecisionQuestion = {
@@ -46,17 +58,34 @@ export async function scoreCandidates(
         false: "Safe to replace with a retrieval anchor",
       },
     };
+    const keyBytes = Buffer.byteLength(JSON.stringify(key));
+    const questionBytes = Buffer.byteLength(JSON.stringify(question));
+    const questionNodes = nodeCount(question);
+    const entryBytes = (questionCount > 0 ? 1 : 0) + keyBytes + 1 + questionBytes;
     if (
-      Object.keys(questions).length >= cfg.maxQuestionsPerBatch ||
-      !fits({ state, questions: { ...questions, [key]: question } })
+      questionCount >= cfg.maxQuestionsPerBatch ||
+      batchBytes + entryBytes >= MAX_BATCH_BYTES ||
+      batchNodes + questionNodes >= MAX_BATCH_NODES
     ) {
-      if (!Object.keys(questions).length) throw new Error("Decision question too large");
+      if (!questionCount) throw new Error("Decision question too large");
       batches.push({ state, questions });
       questions = {};
+      questionCount = 0;
+      batchBytes = baseBytes;
+      batchNodes = baseNodes;
+      const singleEntryBytes = keyBytes + 1 + questionBytes;
+      if (
+        baseBytes + singleEntryBytes >= MAX_BATCH_BYTES ||
+        baseNodes + questionNodes >= MAX_BATCH_NODES
+      )
+        throw new Error("Decision question too large");
     }
     questions[key] = question;
+    batchBytes += (questionCount > 0 ? 1 : 0) + keyBytes + 1 + questionBytes;
+    batchNodes += questionNodes;
+    questionCount++;
   }
-  if (Object.keys(questions).length) batches.push({ state, questions });
+  if (questionCount) batches.push({ state, questions });
   if (batches.length > cfg.maxBatches || !batches.every(fits))
     throw new Error("Decision payload too large");
   const group = new AbortController();
@@ -67,37 +96,26 @@ export async function scoreCandidates(
       const batch = batches[next++];
       const timer = AbortSignal.timeout(cfg.decisionTimeoutMs);
       const signal = AbortSignal.any([group.signal, timer, ...(caller ? [caller] : [])]);
-      signal.throwIfAborted();
-      let cancel!: () => void;
-      const aborted = new Promise<never>((_, reject) => {
-        cancel = () => reject(signal.reason);
-        signal.addEventListener("abort", cancel, { once: true });
-      });
-      try {
-        const outcome = await Promise.race([
-          aborted,
-          runtime.evaluate(batch, {
-            agentId,
-            purpose: "context_engine.selective_compaction",
-            rubricVersion: "1",
-            timeoutMs: cfg.decisionTimeoutMs,
-            signal,
-          }),
-        ]);
-        if (outcome.status !== "ok") throw new Error("Decision unavailable");
-        for (const key of Object.keys(batch.questions)) {
-          const answer = outcome.result.answers[key];
-          if (
-            answer?.type !== "boolean" ||
-            !Number.isFinite(answer.probabilityTrue) ||
-            answer.probabilityTrue < 0 ||
-            answer.probabilityTrue > 1
-          )
-            throw new Error("Invalid Decision answer");
-          if (answer.probabilityTrue < cfg.keepThreshold) pruned.push(units[Number(key.slice(4))]);
-        }
-      } finally {
-        signal.removeEventListener("abort", cancel);
+      const outcome = await raceAbort(signal, () =>
+        runtime.evaluate(batch, {
+          agentId,
+          purpose: "context_engine.selective_compaction",
+          rubricVersion: "1",
+          timeoutMs: cfg.decisionTimeoutMs,
+          signal,
+        }),
+      );
+      if (outcome.status !== "ok") throw new Error("Decision unavailable");
+      for (const key of Object.keys(batch.questions)) {
+        const answer = outcome.result.answers[key];
+        if (
+          answer?.type !== "boolean" ||
+          !Number.isFinite(answer.probabilityTrue) ||
+          answer.probabilityTrue < 0 ||
+          answer.probabilityTrue > 1
+        )
+          throw new Error("Invalid Decision answer");
+        if (answer.probabilityTrue < cfg.keepThreshold) pruned.push(units[Number(key.slice(4))]);
       }
     }
   }

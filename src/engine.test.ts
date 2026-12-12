@@ -109,7 +109,8 @@ it("preserves captures on failover and ignores stale terminal events", async () 
   await engine.assemble(params);
   hook("agent_end", { success: false }, { ...identity, runId: "r1" });
   expect(attempt("a", "r1")).toBeDefined();
-  await engine.assemble(params);
+  // Same prompt hits intra-turn memo; a distinct prompt under the same run still sees r1 capture.
+  await engine.assemble({ ...params, prompt: "ask-failover" });
   expect(received.map((r) => [r.run?.runId, r.run?.senderId, r.workspaceDir])).toEqual([
     ["r1", "sender", "/captured"],
     ["r1", "sender", "/captured"],
@@ -155,7 +156,7 @@ it.each(["session_end", "dispose", "gateway_stop"])(
       signal = r.signal;
       return new Promise(() => {});
     });
-    const pending = engine.assemble(params);
+    const pending = engine.assemble({ ...params, prompt: "ask-pending" });
     hook(end, identity);
     expect(signal?.aborted).toBe(true);
     expect((await pending).messages).toEqual([]);
@@ -416,4 +417,295 @@ it("expires a fallback memo after 60 seconds and clears it on successful agent e
   hook("agent_end", { success: true }, identity);
   await engine.assemble(params);
   expect(prepare).toHaveBeenCalledTimes(3);
+});
+
+it("memoizes and reuses the exact envelope even when compaction.enabled is false", async () => {
+  const { engine, add, capture, hook } = setup({ compaction: { enabled: false } });
+  expect(engine.info.ownsCompaction).toBe(false);
+  capture("r-default");
+  const contributor = vi.fn(async () => ({ ephemeralContext: "memoized-default" }));
+  add("memo", contributor);
+  const first = await engine.assemble(params);
+  const envelope = first.messages[0];
+  expect(envelope).toBeDefined();
+  const retry = await engine.assemble(params);
+  expect(retry.messages[0]).toBe(envelope);
+  const toolLoop = await engine.assemble({ ...params, prompt: undefined, messages: [envelope] });
+  expect(toolLoop.messages).toEqual([envelope]);
+  expect(toolLoop.messages[0]).toBe(envelope);
+  expect(contributor).toHaveBeenCalledTimes(1);
+  hook("agent_end", { success: true }, { ...identity, runId: "r-default" });
+  await engine.assemble(params);
+  expect(contributor).toHaveBeenCalledTimes(2);
+});
+
+it("slides no-runId memo expiry across active tool loops and enforces the 300s hard cap", async () => {
+  vi.useFakeTimers();
+  const { engine, add } = setup();
+  const prepare = vi.fn(async () => ({ ephemeralContext: "sliding" }));
+  add("slide", prepare);
+  const first = await engine.assemble(params);
+  const envelope = first.messages[0];
+  expect(prepare).toHaveBeenCalledTimes(1);
+  // Continuous hits every 20s across 100s (> 60s idle limit) keep reusing the exact envelope.
+  for (let i = 0; i < 5; i++) {
+    vi.advanceTimersByTime(20_000);
+    const hit = await engine.assemble({ ...params, prompt: undefined, messages: [] });
+    expect(hit.messages[0]).toBe(envelope);
+  }
+  expect(prepare).toHaveBeenCalledTimes(1);
+  // Continue sliding up to 280s (still < 300s hard cap).
+  for (let i = 0; i < 9; i++) {
+    vi.advanceTimersByTime(20_000);
+    const hit = await engine.assemble(params);
+    expect(hit.messages[0]).toBe(envelope);
+  }
+  expect(prepare).toHaveBeenCalledTimes(1);
+  // Crossing 300s total lifetime expires the memo even though lastAccessedAtMs was recent.
+  vi.advanceTimersByTime(20_000);
+  await engine.assemble(params);
+  expect(prepare).toHaveBeenCalledTimes(2);
+});
+
+it("uses bounded turn-advancement store and migrates legacy retained receipts once", async () => {
+  const boundedMap = new Map<string, boolean>();
+  const legacyEntries = [
+    { key: "k-old", value: true, createdAt: 100 },
+    { key: "k-new", value: true, createdAt: 200 },
+  ];
+  const legacyDeleteKeys = vi.fn(async (keys: string[]) => {
+    for (const k of keys) {
+      const idx = legacyEntries.findIndex((e) => e.key === k);
+      if (idx >= 0) legacyEntries.splice(idx, 1);
+    }
+  });
+  const openCalls: Record<string, unknown>[] = [];
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: (opts: Record<string, unknown>) => {
+          openCalls.push(opts);
+          if (opts.retention === "retained") {
+            return {
+              entries: async () => legacyEntries.slice(),
+              deleteKeys: legacyDeleteKeys,
+              lookup: async (k: string) => legacyEntries.find((e) => e.key === k)?.value,
+              registerIfAbsent: async () => false,
+            };
+          }
+          return {
+            registerIfAbsent: async (key: string, value: boolean) => {
+              if (boundedMap.has(key)) return false;
+              boundedMap.set(key, value);
+              return true;
+            },
+          };
+        },
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: {},
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  expect(await engine.commitTurn({ advancementKey: "turn-1" })).toEqual({ status: "committed" });
+  expect(await engine.commitTurn({ advancementKey: "turn-1" })).toEqual({ status: "duplicate" });
+  expect(legacyDeleteKeys).toHaveBeenCalledWith(["k-old", "k-new"]);
+  expect(boundedMap.has("k-old")).toBe(true);
+  expect(boundedMap.has("k-new")).toBe(true);
+  expect(openCalls).toContainEqual({
+    namespace: "turn-advancement",
+    retention: "bounded",
+    maxEntries: 8192,
+    overflowPolicy: "evict-oldest",
+    defaultTtlMs: 7 * 86_400_000,
+  });
+});
+
+it("retries failed legacy receipt migration and still detects legacy duplicates via lookup", async () => {
+  const { createHash } = await import("node:crypto");
+  const legacyKey = createHash("sha256").update("already-accepted").digest("hex");
+  const boundedMap = new Map<string, boolean>();
+  const legacyMap = new Map<string, { key: string; value: boolean; createdAt: number }>([
+    [legacyKey, { key: legacyKey, value: true, createdAt: 100 }],
+  ]);
+  let failEntries = true;
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: (opts: Record<string, unknown>) => {
+          if (opts.retention === "retained") {
+            return {
+              entries: async () => {
+                if (failEntries) throw new Error("transient sqlite busy");
+                return [...legacyMap.values()];
+              },
+              lookup: async (k: string) => legacyMap.get(k)?.value,
+              deleteKeys: async (keys: string[]) => {
+                for (const k of keys) legacyMap.delete(k);
+              },
+            };
+          }
+          return {
+            registerIfAbsent: async (key: string, value: boolean) => {
+              if (boundedMap.has(key)) return false;
+              boundedMap.set(key, value);
+              return true;
+            },
+          };
+        },
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: {},
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  // First attempt: migration fails, but legacy.lookup() still catches the duplicate!
+  expect(await engine.commitTurn({ advancementKey: "already-accepted" })).toEqual({
+    status: "duplicate",
+  });
+  expect(legacyMap.size).toBe(1);
+  // Second attempt: migration succeeds and cleans up the snapshotted legacy key.
+  failEntries = false;
+  expect(await engine.commitTurn({ advancementKey: "new-turn" })).toEqual({ status: "committed" });
+  expect(legacyMap.size).toBe(0);
+  expect(boundedMap.has(legacyKey)).toBe(true);
+  // Even after migration drained legacyMap, a late legacy key is still detected on bounded miss
+  // without writing back to boundedMap (preserving bounded capacity).
+  const lateKey = createHash("sha256").update("late-legacy-writer").digest("hex");
+  legacyMap.set(lateKey, { key: lateKey, value: true, createdAt: 300 });
+  expect(await engine.commitTurn({ advancementKey: "late-legacy-writer" })).toEqual({
+    status: "duplicate",
+  });
+  expect(boundedMap.has(lateKey)).toBe(false);
+});
+
+it("propagates legacy lookup errors while migration is incomplete so host outbox retries", async () => {
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: (opts: Record<string, unknown>) => {
+          if (opts.retention === "retained") {
+            return {
+              entries: async () => {
+                throw new Error("sqlite busy");
+              },
+              lookup: async () => {
+                throw new Error("sqlite busy on lookup");
+              },
+            };
+          }
+          return {
+            lookup: async () => undefined,
+            registerIfAbsent: async () => true,
+          };
+        },
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: {},
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  await expect(engine.commitTurn({ advancementKey: "unknown-state" })).rejects.toThrow(
+    "sqlite busy on lookup",
+  );
+});
+
+it("reflects dynamic compaction disable in info.ownsCompaction immediately", () => {
+  let liveConfig: unknown = { compaction: { enabled: true } };
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      config: {
+        current: () => ({ plugins: { entries: { "context-engine": { config: liveConfig } } } }),
+      },
+      state: {
+        openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
+          registerIfAbsent: async () => true,
+        }),
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: { compaction: { enabled: true } },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  expect(engine.info.ownsCompaction).toBe(true);
+  liveConfig = { compaction: { enabled: false } };
+  expect(engine.info.ownsCompaction).toBe(false);
+});
+
+it("reads live config updates dynamically and degrades gracefully on invalid config", async () => {
+  let liveConfig: unknown = { enabled: true, disabledContributors: [] };
+  const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() };
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      config: {
+        current: () => ({ plugins: { entries: { "context-engine": { config: liveConfig } } } }),
+      },
+      state: {
+        openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
+          registerIfAbsent: async () => true,
+        }),
+      },
+    },
+    logger,
+    pluginConfig: { enabled: true },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  const registry = getOrCreateTurnContextRegistry();
+  const fn = vi.fn(async () => ({ ephemeralContext: "live" }));
+  registry.register({ id: "c1", priority: 10, prepareTurnContext: fn });
+
+  expect(JSON.stringify((await engine.assemble({ ...params, prompt: "p1" })).messages)).toContain(
+    "live",
+  );
+  // Dynamically disable contributor without restarting.
+  liveConfig = { enabled: true, disabledContributors: ["c1"] };
+  expect((await engine.assemble({ ...params, prompt: "p2" })).messages).toEqual([]);
+  // Invalid runtime config logs once and preserves last valid config (disabledContributors: ["c1"]).
+  const badConfig = { contributorTimeoutMs: 1 };
+  liveConfig = badConfig;
+  expect((await engine.assemble({ ...params, prompt: "p3" })).messages).toEqual([]);
+  expect((await engine.assemble({ ...params, prompt: "p4" })).messages).toEqual([]);
+  expect(logger.warn).toHaveBeenCalledTimes(1);
 });

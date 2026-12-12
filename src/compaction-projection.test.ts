@@ -247,3 +247,17 @@ it("resolves rewritten calls and results and skips ambiguous replay identities",
   // Legacy records have no fallback identity.
   expect(projected([replayResult], state)[0]).toBe(replayResult);
 });
+
+it("recomputes replayFingerprint when a message or block is mutated without a snapshot cache", async () => {
+  const { replayFingerprint } = await import("./compaction-projection.js");
+  const mutableResult: Record<string, unknown> = {
+    role: "toolResult",
+    toolCallId: "c1",
+    toolName: "read",
+    timestamp: 1,
+    content: [{ type: "text", text: "first" }],
+  };
+  const fp1 = replayFingerprint(mutableResult);
+  mutableResult.content = [{ type: "text", text: "second" }];
+  expect(replayFingerprint(mutableResult)).not.toBe(fp1);
+});

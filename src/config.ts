@@ -1,5 +1,9 @@
-import { buildJsonPluginConfigSchema } from "openclaw/plugin-sdk/core";
-import manifest from "../openclaw.plugin.json" with { type: "json" };
+import { readFileSync } from "node:fs";
+import { buildJsonPluginConfigSchema, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+
+const manifest = JSON.parse(
+  readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
+) as { configSchema: Parameters<typeof buildJsonPluginConfigSchema>[0] };
 
 export interface CompactionConfig {
   enabled: boolean;
@@ -69,3 +73,82 @@ export const configSchema: ReturnType<typeof buildJsonPluginConfigSchema> = {
     }
   },
 };
+
+type ConfigHost = Pick<OpenClawPluginApi, "pluginConfig" | "config" | "logger"> & {
+  runtime?: {
+    config?: {
+      current?: () => {
+        plugins?: { entries?: Record<string, { config?: unknown }> };
+      };
+    };
+  };
+};
+
+/** Dynamically resolve live plugin config with reference caching and graceful degradation. */
+export function createConfigReader(api: ConfigHost): () => EngineConfig {
+  const unset = Symbol("unset");
+  const missingEntry = Symbol("missingEntry");
+  let lastValid = parseConfig({});
+  if (api.pluginConfig !== undefined) {
+    try {
+      lastValid = parseConfig(api.pluginConfig);
+    } catch {
+      /* Keep defaults; initial read() logs a single warning if startup config is invalid. */
+    }
+  }
+  let lastRaw: unknown = unset;
+  let lastFailedRaw: unknown = unset;
+  const warnedBadObjects = new WeakSet<object>();
+  let snapshotFailed = false;
+  const readRaw = (): { ok: true; value: unknown } | { ok: false; error: unknown } => {
+    try {
+      const currentFn = api.runtime?.config?.current;
+      if (typeof currentFn === "function") {
+        const snapshot = currentFn() as
+          { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined;
+        if (snapshot && typeof snapshot === "object") {
+          // Live snapshot is authoritative: an omitted entry resets to defaults ({}),
+          // instead of resurrecting stale startup api.pluginConfig.
+          const live = snapshot.plugins?.entries?.["context-engine"]?.config;
+          return { ok: true, value: live === undefined ? missingEntry : live };
+        }
+      }
+      return { ok: true, value: api.pluginConfig ?? missingEntry };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  };
+  const read = (): EngineConfig => {
+    const sample = readRaw();
+    if (!sample.ok) {
+      if (!snapshotFailed) {
+        snapshotFailed = true;
+        api.logger.warn(
+          `context-engine: failed reading live config, keeping previous valid settings: ${String(sample.error)}`,
+        );
+      }
+      return lastValid;
+    }
+    snapshotFailed = false;
+    const raw = sample.value;
+    if (raw === lastRaw) return lastValid;
+    if (raw !== null && typeof raw === "object" && warnedBadObjects.has(raw)) return lastValid;
+    if (raw === lastFailedRaw) return lastValid;
+    try {
+      const parsed = parseConfig(raw === missingEntry ? {} : raw);
+      lastRaw = raw;
+      lastValid = parsed;
+      lastFailedRaw = unset;
+      return parsed;
+    } catch (error) {
+      lastFailedRaw = raw;
+      if (raw !== null && typeof raw === "object") warnedBadObjects.add(raw);
+      api.logger.warn(
+        `context-engine: invalid config ignored, keeping previous valid settings: ${String(error)}`,
+      );
+      return lastValid;
+    }
+  };
+  read();
+  return read;
+}
