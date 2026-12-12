@@ -196,7 +196,7 @@ export class UnifiedContextEngine implements ContextEngine {
     this.info = {
       id: "context-engine",
       name: "Unified Context Engine",
-      version: "2026.12.7",
+      version: "2026.12.10",
       get ownsCompaction() {
         return hasCompactor && getConfig().compaction.enabled;
       },
