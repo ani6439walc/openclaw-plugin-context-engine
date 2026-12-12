@@ -101,6 +101,8 @@ export class UnifiedContextEngine implements ContextEngine {
     if (this.lifecycle.legacyReceiptsMigration) return this.lifecycle.legacyReceiptsMigration;
     let job!: Promise<boolean>;
     job = (async (): Promise<boolean> => {
+      // Yield a microtask so single-flight slot assignment always precedes any sync throw.
+      await Promise.resolve();
       try {
         const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
           namespace: "turn-advancement",
@@ -116,25 +118,32 @@ export class UnifiedContextEngine implements ContextEngine {
           return true;
         }
         const bounded = this.getReceiptsStore();
+        const existingBounded =
+          typeof bounded.entries === "function" ? (await bounded.entries()).length : 0;
+        const budget = Math.max(0, TURN_ADVANCEMENT_MAX_ENTRIES - existingBounded);
         const newest = rows
           .slice()
           .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
-          .slice(0, TURN_ADVANCEMENT_MAX_ENTRIES)
+          .slice(0, budget)
           .reverse();
         for (const row of newest) {
           await bounded.registerIfAbsent(row.key, row.value ?? true);
         }
-        // Delete only the snapshotted keys so any concurrent write is preserved.
+        // Delete only the snapshotted keys in bounded chunks so concurrent writes are preserved.
         const keys = rows.map((row) => row.key);
         if (typeof legacy.deleteKeys === "function") {
-          await legacy.deleteKeys(keys);
+          for (let i = 0; i < keys.length; i += 1000) {
+            await legacy.deleteKeys(keys.slice(i, i + 1000));
+          }
         } else if (typeof legacy.delete === "function") {
           for (const k of keys) await legacy.delete(k);
-        } else if (typeof legacy.clear === "function") {
-          await legacy.clear();
         }
-        this.lifecycle.legacyReceiptsMigrated = true;
-        return true;
+        const remaining = await legacy.entries();
+        if (remaining.length === 0) {
+          this.lifecycle.legacyReceiptsMigrated = true;
+          return true;
+        }
+        return false;
       } catch (error) {
         this.host.logger.warn(
           `context-engine: legacy turn-advancement migration deferred: ${String(error)}`,
@@ -158,13 +167,19 @@ export class UnifiedContextEngine implements ContextEngine {
     const migrated = await this.migrateLegacyReceipts();
     const receipts = this.getReceiptsStore();
     const key = createHash("sha256").update(advancementKey).digest("hex");
+    if (typeof receipts.lookup === "function") {
+      const alreadyBounded = await receipts.lookup(key);
+      if (alreadyBounded !== undefined) return { status: "duplicate" };
+    }
     if (!migrated) {
+      // Do not swallow lookup errors: if legacy status is unknown, let the host outbox retry
+      // rather than falsely acknowledging an already-accepted turn as "committed".
       const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
         namespace: "turn-advancement",
         retention: "retained",
       });
       if (typeof legacy.lookup === "function") {
-        const existing = await legacy.lookup(key).catch(() => undefined);
+        const existing = await legacy.lookup(key);
         if (existing !== undefined) {
           await receipts.registerIfAbsent(key, true);
           return { status: "duplicate" };
@@ -183,12 +198,15 @@ export class UnifiedContextEngine implements ContextEngine {
     compactor?: SelectiveCompactor,
   ) {
     this.getConfig = typeof config === "function" ? config : () => config;
-    const initial = this.getConfig();
+    const hasCompactor = Boolean(compactor);
+    const getConfig = this.getConfig;
     this.info = {
       id: "context-engine",
       name: "Unified Context Engine",
       version: "2026.12.7",
-      ownsCompaction: initial.compaction.enabled,
+      get ownsCompaction() {
+        return hasCompactor && getConfig().compaction.enabled;
+      },
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
         turnAdvancementIdempotency: "atomic-idempotent-v1",

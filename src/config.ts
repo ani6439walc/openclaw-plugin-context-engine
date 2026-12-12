@@ -89,8 +89,16 @@ export function createConfigReader(api: ConfigHost): () => EngineConfig {
   const unset = Symbol("unset");
   const missingEntry = Symbol("missingEntry");
   let lastValid = parseConfig({});
+  if (api.pluginConfig !== undefined) {
+    try {
+      lastValid = parseConfig(api.pluginConfig);
+    } catch {
+      /* Keep defaults; initial read() logs a single warning if startup config is invalid. */
+    }
+  }
   let lastRaw: unknown = unset;
   let lastFailedRaw: unknown = unset;
+  const warnedBadObjects = new WeakSet<object>();
   let snapshotFailed = false;
   const readRaw = (): { ok: true; value: unknown } | { ok: false; error: unknown } => {
     try {
@@ -124,6 +132,8 @@ export function createConfigReader(api: ConfigHost): () => EngineConfig {
     snapshotFailed = false;
     const raw = sample.value;
     if (raw === lastRaw) return lastValid;
+    if (raw !== null && typeof raw === "object" && warnedBadObjects.has(raw)) return lastValid;
+    if (raw === lastFailedRaw) return lastValid;
     try {
       const parsed = parseConfig(raw === missingEntry ? {} : raw);
       lastRaw = raw;
@@ -131,12 +141,11 @@ export function createConfigReader(api: ConfigHost): () => EngineConfig {
       lastFailedRaw = unset;
       return parsed;
     } catch (error) {
-      if (raw !== lastFailedRaw) {
-        lastFailedRaw = raw;
-        api.logger.warn(
-          `context-engine: invalid config ignored, keeping previous valid settings: ${String(error)}`,
-        );
-      }
+      lastFailedRaw = raw;
+      if (raw !== null && typeof raw === "object") warnedBadObjects.add(raw);
+      api.logger.warn(
+        `context-engine: invalid config ignored, keeping previous valid settings: ${String(error)}`,
+      );
       return lastValid;
     }
   };

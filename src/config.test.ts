@@ -193,4 +193,21 @@ it("reads dynamic config with reference caching and falls back safely on invalid
   expect(throwingReader().contributorTimeoutMs).toBe(1500);
   expect(throwingReader().contributorTimeoutMs).toBe(1500);
   expect(throwWarn).toHaveBeenCalledTimes(1);
+
+  // First live read throwing preserves valid startup api.pluginConfig instead of defaults.
+  const startupThrowWarn = vi.fn();
+  const startupFallbackReader = createConfigReader({
+    pluginConfig: { contributorTimeoutMs: 1750 },
+    config: {},
+    logger: { warn: startupThrowWarn } as any,
+    runtime: {
+      config: {
+        current: () => {
+          throw new Error("initial snapshot unavailable");
+        },
+      },
+    },
+  });
+  expect(startupFallbackReader().contributorTimeoutMs).toBe(1750);
+  expect(startupThrowWarn).toHaveBeenCalledTimes(1);
 });

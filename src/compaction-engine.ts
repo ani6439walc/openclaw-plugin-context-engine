@@ -169,6 +169,7 @@ export class SelectiveCompactor {
     );
     const decisionLatencyMs = Math.round(performance.now() - started);
     p.abortSignal?.throwIfAborted();
+    if (!this.getConfig().enabled) return;
     const next = addAnchors(state, pruned, boundary, now);
     const tokensAfter = count(next);
     const reclaimed = tokensBefore - tokensAfter;

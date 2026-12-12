@@ -587,6 +587,76 @@ it("retries failed legacy receipt migration and still detects legacy duplicates 
   expect(boundedMap.has(legacyKey)).toBe(true);
 });
 
+it("propagates legacy lookup errors while migration is incomplete so host outbox retries", async () => {
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: (opts: Record<string, unknown>) => {
+          if (opts.retention === "retained") {
+            return {
+              entries: async () => {
+                throw new Error("sqlite busy");
+              },
+              lookup: async () => {
+                throw new Error("sqlite busy on lookup");
+              },
+            };
+          }
+          return {
+            lookup: async () => undefined,
+            registerIfAbsent: async () => true,
+          };
+        },
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: {},
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  await expect(engine.commitTurn({ advancementKey: "unknown-state" })).rejects.toThrow(
+    "sqlite busy on lookup",
+  );
+});
+
+it("reflects dynamic compaction disable in info.ownsCompaction immediately", () => {
+  let liveConfig: unknown = { compaction: { enabled: true } };
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      config: {
+        current: () => ({ plugins: { entries: { "context-engine": { config: liveConfig } } } }),
+      },
+      state: {
+        openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
+          registerIfAbsent: async () => true,
+        }),
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: { compaction: { enabled: true } },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  expect(engine.info.ownsCompaction).toBe(true);
+  liveConfig = { compaction: { enabled: false } };
+  expect(engine.info.ownsCompaction).toBe(false);
+});
+
 it("reads live config updates dynamically and degrades gracefully on invalid config", async () => {
   let liveConfig: unknown = { enabled: true, disabledContributors: [] };
   const logger = { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() };
