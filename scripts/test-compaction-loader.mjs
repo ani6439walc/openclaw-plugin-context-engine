@@ -52,6 +52,7 @@ async function run(...args) {
 }
 let phase = "",
   step = 0,
+  summaryRequestsObserved = 0,
   anchor;
 const requests = [];
 const server = createServer(async (req, res) => {
@@ -76,8 +77,12 @@ const server = createServer(async (req, res) => {
       }),
     };
   step++;
+  const activePromptText = JSON.stringify(body.messages?.at(-1) ?? "");
   const isCompactionSummaryRequest =
-    phase === "FALLBACK" || JSON.stringify(body.messages ?? []).includes("## Goal");
+    !call &&
+    (phase === "FALLBACK" ||
+      (activePromptText.includes("## Goal") && activePromptText.includes("## Exact identifiers")));
+  if (isCompactionSummaryRequest) summaryRequestsObserved++;
   const delta = call
     ? {
         role: "assistant",
@@ -428,18 +433,30 @@ try {
   await turn("BYTESTAIL", "recent ".repeat(2000), byteKey);
   assert.equal((await compact(byteKey)).result?.details?.mode, "jev-selective");
   assert.equal(states().length, 1);
+  // Control turn without maxActiveTranscriptBytes: older retained tool output is still sent.
+  const [unbounded] = await turn("UNBOUNDED", "", byteKey);
+  const unboundedWire = JSON.stringify(unbounded);
+  assert.match(unboundedWire, /KEEP-RESULT/);
+  assert.match(unboundedWire, /PHASE-UNBOUNDED/);
   gateway.kill("SIGTERM");
   await exit;
   config.agents.defaults.compaction.maxActiveTranscriptBytes = 1;
   writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config), { mode: 0o600 });
   await startFixtureGateway();
-  // OpenClaw 2026.12.10 removed runtimeContext.preflightCompactionTrigger="transcript_bytes"
-  // and enforces maxActiveTranscriptBytes at assembly time via boundContextEngineAssembly.
-  // A follow-up compact(byteKey) therefore evaluates selective compaction normally, falls back
-  // to native runtime compaction when nothing further can be reclaimed, and clears saved state.
+  // OpenClaw 2026.12.10 enforces maxActiveTranscriptBytes at assembly time via
+  // boundContextEngineAssembly: older history is trimmed while the current turn is preserved.
+  const [bounded] = await turn("BOUNDED", "", byteKey);
+  const boundedWire = JSON.stringify(bounded);
+  assert.ok(!/KEEP-RESULT/.test(boundedWire), "maxActiveTranscriptBytes must trim older history");
+  assert.match(boundedWire, /PHASE-BOUNDED/);
+  // A follow-up manual compact falls back to native runtime compaction and clears saved state.
   const byteFallback = await compact(byteKey);
   assert.ok(byteFallback.compacted);
   assert.equal(states().length, 0);
+  assert.ok(
+    summaryRequestsObserved >= 3,
+    `expected >=3 checkpoint summary requests, got ${summaryRequestsObserved}`,
+  );
   console.log(
     JSON.stringify({
       modelCalls: one.length,
