@@ -42,6 +42,7 @@ export class SelectiveCompactor {
     cfg: CompactionConfig | (() => CompactionConfig),
     private readonly runtime: OpenClawPluginApi["runtime"],
     private readonly store: CompactionStore,
+    private readonly logger?: Pick<OpenClawPluginApi["logger"], "warn">,
   ) {
     this.getConfig = typeof cfg === "function" ? cfg : () => cfg;
   }
@@ -193,6 +194,9 @@ export class SelectiveCompactor {
         if (!restored) await this.store.delete(p.sessionId);
       } catch (error) {
         this.store.evict(p.sessionId);
+        this.logger?.warn(
+          `context-engine: failed rolling back undelivered compaction revision ${next.revision} for session ${p.sessionId}: ${String(error)}`,
+        );
         throw error;
       }
       return;

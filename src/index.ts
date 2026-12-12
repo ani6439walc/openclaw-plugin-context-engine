@@ -27,7 +27,7 @@ export default definePluginEntry({
       );
     const store = initialConfig.compaction.enabled ? new CompactionStore(api.runtime) : undefined;
     const compactor = store
-      ? new SelectiveCompactor(() => readConfig().compaction, api.runtime, store)
+      ? new SelectiveCompactor(() => readConfig().compaction, api.runtime, store, api.logger)
       : undefined;
     api.registerContextEngine(
       "context-engine",
