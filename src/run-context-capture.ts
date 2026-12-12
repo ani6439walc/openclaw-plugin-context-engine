@@ -91,7 +91,7 @@ interface EnvelopeMemo {
 export class TurnLifecycle {
   private readonly envelopes = new Map<string, EnvelopeMemo>();
   legacyReceiptsMigrated = false;
-  legacyReceiptsMigration?: Promise<boolean>;
+  receiptQueue: Promise<unknown> = Promise.resolve();
   memo(key: string, sessionId: string, runId: string | undefined, promptMissing: boolean) {
     const now = Date.now();
     for (const [k, v] of this.envelopes) {

@@ -585,12 +585,14 @@ it("retries failed legacy receipt migration and still detects legacy duplicates 
   expect(await engine.commitTurn({ advancementKey: "new-turn" })).toEqual({ status: "committed" });
   expect(legacyMap.size).toBe(0);
   expect(boundedMap.has(legacyKey)).toBe(true);
-  // Even after migration drained legacyMap, a late legacy key is still detected on bounded miss.
+  // Even after migration drained legacyMap, a late legacy key is still detected on bounded miss
+  // without writing back to boundedMap (preserving bounded capacity).
   const lateKey = createHash("sha256").update("late-legacy-writer").digest("hex");
   legacyMap.set(lateKey, { key: lateKey, value: true, createdAt: 300 });
   expect(await engine.commitTurn({ advancementKey: "late-legacy-writer" })).toEqual({
     status: "duplicate",
   });
+  expect(boundedMap.has(lateKey)).toBe(false);
 });
 
 it("propagates legacy lookup errors while migration is incomplete so host outbox retries", async () => {

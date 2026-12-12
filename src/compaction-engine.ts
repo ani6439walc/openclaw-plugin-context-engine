@@ -186,7 +186,8 @@ export class SelectiveCompactor {
     )
       return;
     if (!this.getConfig().enabled) {
-      await this.store.delete(p.sessionId).catch(() => {});
+      if (existing) await this.store.save(state, p.abortSignal).catch(() => {});
+      else await this.store.delete(p.sessionId).catch(() => {});
       return;
     }
     return {

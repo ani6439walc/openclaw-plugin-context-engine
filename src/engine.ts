@@ -96,73 +96,59 @@ export class UnifiedContextEngine implements ContextEngine {
   private getReceiptsStore() {
     return (this.receiptsStore ??= openReceiptsStore(this.host));
   }
-  private migrateLegacyReceipts(): Promise<boolean> {
-    if (this.lifecycle.legacyReceiptsMigrated) return Promise.resolve(true);
-    if (this.lifecycle.legacyReceiptsMigration) return this.lifecycle.legacyReceiptsMigration;
-    let job!: Promise<boolean>;
-    job = (async (): Promise<boolean> => {
-      // Yield a microtask so single-flight slot assignment always precedes any sync throw.
-      await Promise.resolve();
-      try {
-        const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
-          namespace: "turn-advancement",
-          retention: "retained",
-        });
-        if (typeof legacy.entries !== "function") {
-          this.lifecycle.legacyReceiptsMigrated = true;
-          return true;
-        }
-        const rows = await legacy.entries();
-        if (!rows.length) {
-          this.lifecycle.legacyReceiptsMigrated = true;
-          return true;
-        }
-        const bounded = this.getReceiptsStore();
-        const existingRows = typeof bounded.entries === "function" ? await bounded.entries() : [];
-        const existingKeys = new Set(existingRows.map((row) => row.key));
-        const budget = Math.max(0, TURN_ADVANCEMENT_MAX_ENTRIES - existingKeys.size);
-        const missing = rows
-          .filter((row) => !existingKeys.has(row.key))
-          .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
-          .slice(0, budget)
-          .reverse();
-        for (const row of missing) {
-          await bounded.registerIfAbsent(row.key, row.value ?? true);
-        }
-        // Delete only the snapshotted keys in bounded chunks so concurrent writes are preserved.
-        const keys = rows.map((row) => row.key);
-        if (typeof legacy.deleteKeys === "function") {
-          for (let i = 0; i < keys.length; i += 1000) {
-            await legacy.deleteKeys(keys.slice(i, i + 1000));
-          }
-        } else if (typeof legacy.delete === "function") {
-          for (const k of keys) await legacy.delete(k);
-        }
-        const remaining = await legacy.entries();
-        if (remaining.length === 0) {
-          this.lifecycle.legacyReceiptsMigrated = true;
-          return true;
-        }
-        return false;
-      } catch (error) {
-        this.host.logger.warn(
-          `context-engine: legacy turn-advancement migration deferred: ${String(error)}`,
-        );
-        return false;
-      } finally {
-        if (this.lifecycle.legacyReceiptsMigration === job) {
-          this.lifecycle.legacyReceiptsMigration = undefined;
-        }
+  private async migrateLegacyReceipts(): Promise<boolean> {
+    if (this.lifecycle.legacyReceiptsMigrated) return true;
+    try {
+      const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
+        namespace: "turn-advancement",
+        retention: "retained",
+      });
+      if (typeof legacy.entries !== "function") {
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
       }
-    })();
-    this.lifecycle.legacyReceiptsMigration = job;
-    return job;
+      const rows = await legacy.entries();
+      if (!rows.length) {
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
+      }
+      const bounded = this.getReceiptsStore();
+      const existingRows = typeof bounded.entries === "function" ? await bounded.entries() : [];
+      const existingKeys = new Set(existingRows.map((row) => row.key));
+      const budget = Math.max(0, TURN_ADVANCEMENT_MAX_ENTRIES - existingKeys.size);
+      const missing = rows
+        .filter((row) => !existingKeys.has(row.key))
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+        .slice(0, budget)
+        .reverse();
+      for (const row of missing) {
+        await bounded.registerIfAbsent(row.key, row.value ?? true);
+      }
+      // Delete only the snapshotted keys in bounded chunks so concurrent writes are preserved.
+      const keys = rows.map((row) => row.key);
+      if (typeof legacy.deleteKeys === "function") {
+        for (let i = 0; i < keys.length; i += 1000) {
+          await legacy.deleteKeys(keys.slice(i, i + 1000));
+        }
+      } else if (typeof legacy.delete === "function") {
+        for (const k of keys) await legacy.delete(k);
+      }
+      const remaining = await legacy.entries();
+      if (remaining.length === 0) {
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
+      }
+      return false;
+    } catch (error) {
+      this.host.logger.warn(
+        `context-engine: legacy turn-advancement migration deferred: ${String(error)}`,
+      );
+      return false;
+    }
   }
-  async commitTurn({
-    advancementKey,
-  }: Pick<Parameters<NonNullable<ContextEngine["commitTurn"]>>[0], "advancementKey">): ReturnType<
-    NonNullable<ContextEngine["commitTurn"]>
-  > {
+  private async commitTurnSerial(
+    advancementKey: string,
+  ): ReturnType<NonNullable<ContextEngine["commitTurn"]>> {
     // The host retries durable advancement even across process restarts. Store only a receipt.
     await this.migrateLegacyReceipts();
     const receipts = this.getReceiptsStore();
@@ -171,22 +157,30 @@ export class UnifiedContextEngine implements ContextEngine {
       const alreadyBounded = await receipts.lookup(key);
       if (alreadyBounded !== undefined) return { status: "duplicate" };
     }
-    // Always consult legacy retained receipts on a bounded miss so a late legacy writer or
-    // deferred migration can never cause a duplicate turn to be reported as "committed".
-    // Propagate lookup errors so the host outbox retries when legacy state is unknown.
+    // Always consult legacy retained receipts on a bounded miss without writing back to bounded
+    // (avoiding evicting newer bounded receipts on retry). Propagate lookup errors so outbox retries.
     const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
       namespace: "turn-advancement",
       retention: "retained",
     });
     if (typeof legacy.lookup === "function") {
       const existing = await legacy.lookup(key);
-      if (existing !== undefined) {
-        await receipts.registerIfAbsent(key, true);
-        return { status: "duplicate" };
-      }
+      if (existing !== undefined) return { status: "duplicate" };
     }
     const created = await receipts.registerIfAbsent(key, true);
     return { status: created ? "committed" : "duplicate" };
+  }
+  commitTurn({
+    advancementKey,
+  }: Pick<Parameters<NonNullable<ContextEngine["commitTurn"]>>[0], "advancementKey">): ReturnType<
+    NonNullable<ContextEngine["commitTurn"]>
+  > {
+    // Serialize migration and receipt commits per registration so retries and imports cannot interleave.
+    const run = this.lifecycle.receiptQueue
+      .catch(() => {})
+      .then(() => this.commitTurnSerial(advancementKey));
+    this.lifecycle.receiptQueue = run;
+    return run;
   }
   constructor(
     config: EngineConfig | (() => EngineConfig),
