@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { parseConfig, configSchema } from "./config.js";
+import { expect, it, vi } from "vitest";
+import { parseConfig, configSchema, createConfigReader } from "./config.js";
 
 it("applies the manifest defaults without sharing mutable values", () => {
   const config = parseConfig();
@@ -125,4 +125,35 @@ it("validates every nested compaction bound, integer field, and boolean", () => 
     { fallbackToRuntime: 0 },
   ])
     expect(() => parseConfig({ compaction })).toThrow();
+});
+
+it("reads dynamic config with reference caching and falls back safely on invalid startup or runtime config", () => {
+  const warn = vi.fn();
+  let live: unknown = { contributorTimeoutMs: 1 }; // invalid at startup
+  const reader = createConfigReader({
+    pluginConfig: {},
+    config: {},
+    logger: { warn } as any,
+    runtime: {
+      config: {
+        current: () => ({ plugins: { entries: { "context-engine": { config: live } } } }),
+      },
+    },
+  });
+  // Startup invalid config falls back to defaults and warns once.
+  expect(reader().contributorTimeoutMs).toBe(23000);
+  expect(reader().contributorTimeoutMs).toBe(23000);
+  expect(warn).toHaveBeenCalledTimes(1);
+
+  // Valid update takes effect immediately and caches by reference.
+  live = { contributorTimeoutMs: 1000, totalTimeoutMs: 2000 };
+  const first = reader();
+  expect(first.contributorTimeoutMs).toBe(1000);
+  expect(reader()).toBe(first);
+
+  // Subsequent invalid update keeps last valid config and warns once for the bad reference.
+  live = { totalTimeoutMs: 500, contributorTimeoutMs: 2000 };
+  expect(reader()).toBe(first);
+  expect(reader()).toBe(first);
+  expect(warn).toHaveBeenCalledTimes(2);
 });

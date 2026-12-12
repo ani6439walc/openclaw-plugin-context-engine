@@ -37,11 +37,14 @@ function addAnchors(
 }
 export class SelectiveCompactor {
   private readonly active = new Map<string, Promise<unknown>>();
+  private readonly getConfig: () => CompactionConfig;
   constructor(
-    private readonly cfg: CompactionConfig,
+    cfg: CompactionConfig | (() => CompactionConfig),
     private readonly runtime: OpenClawPluginApi["runtime"],
     private readonly store: CompactionStore,
-  ) {}
+  ) {
+    this.getConfig = typeof cfg === "function" ? cfg : () => cfg;
+  }
   async compact(p: Params): ReturnType<typeof delegateCompactionToRuntime> {
     const pending = this.active.get(p.sessionId);
     const operation = (pending ?? Promise.resolve()).catch(() => {}).then(() => this.run(p));
@@ -67,8 +70,8 @@ export class SelectiveCompactor {
       }
     }
     p.abortSignal?.throwIfAborted();
-    if (!this.cfg.fallbackToRuntime)
-      return { ok: false, compacted: false, reason: "jev-not-converged" };
+    const cfg = this.getConfig();
+    if (!cfg.fallbackToRuntime) return { ok: false, compacted: false, reason: "jev-not-converged" };
     const fallback = await delegateCompactionToRuntime(p);
     if (fallback.ok && fallback.compacted) {
       const ids = new Set([
@@ -81,7 +84,7 @@ export class SelectiveCompactor {
     return fallback;
   }
   private async select(p: Params) {
-    const { cfg } = this;
+    const cfg = this.getConfig();
     const agentId = p.agentId ?? p.sessionTarget?.agentId;
     const target = {
       agentId,

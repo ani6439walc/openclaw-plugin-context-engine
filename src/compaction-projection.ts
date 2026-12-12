@@ -36,9 +36,19 @@ export function isMidTurn(msg: unknown) {
       (msg.role === "assistant" && Array.isArray(msg.content) && msg.content.some(isToolCall)))
   );
 }
+const resultFingerprintCache = new WeakMap<Fields, string>();
+const callFingerprintCache = new WeakMap<Fields, WeakMap<Fields, string>>();
+
 // Exclude provider-assigned IDs and transient argument buffers. A canonical JSON
 // encoding also tolerates adapters reordering object keys between processes.
 export function replayFingerprint(message: Fields, block?: Fields) {
+  if (block) {
+    const cached = callFingerprintCache.get(message)?.get(block);
+    if (cached !== undefined) return cached;
+  } else {
+    const cached = resultFingerprintCache.get(message);
+    if (cached !== undefined) return cached;
+  }
   const payload = block ? block[argsField(block)] : message.content;
   const canonical = JSON.stringify(payload, (_key, value) =>
     record(value)
@@ -52,7 +62,7 @@ export function replayFingerprint(message: Fields, block?: Fields) {
   const payloadHash = createHash("sha256")
     .update(canonical ?? "undefined")
     .digest("hex");
-  return createHash("sha256")
+  const digest = createHash("sha256")
     .update(
       JSON.stringify([
         block ? "call" : "result",
@@ -63,6 +73,17 @@ export function replayFingerprint(message: Fields, block?: Fields) {
       ]),
     )
     .digest("hex");
+  if (block) {
+    let byBlock = callFingerprintCache.get(message);
+    if (!byBlock) {
+      byBlock = new WeakMap();
+      callFingerprintCache.set(message, byBlock);
+    }
+    byBlock.set(block, digest);
+  } else {
+    resultFingerprintCache.set(message, digest);
+  }
+  return digest;
 }
 type ReplayPart = { message: Fields; part: Fields; id: string };
 function count<K>(counts: Map<K, number>, key: K) {

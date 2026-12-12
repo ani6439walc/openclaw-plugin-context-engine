@@ -4,6 +4,7 @@ import { projectCompactedMessages, isMidTurn } from "./compaction-projection.js"
 import { createHash } from "node:crypto";
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { HarnessContextEngine as ContextEngine } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { raceAbort } from "./abort.js";
 import type { EngineConfig } from "./config.js";
 import {
   buildEnvelope,
@@ -32,6 +33,19 @@ type Status = TurnContextAttemptRecord["status"];
 type Prepared = { status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
 
+const TURN_ADVANCEMENT_MAX_ENTRIES = 8192;
+const TURN_ADVANCEMENT_TTL_MS = 7 * 86_400_000;
+
+function openReceiptsStore(host: Host) {
+  return host.runtime.state.openKeyedStoreV2<boolean>({
+    namespace: "turn-advancement",
+    retention: "bounded",
+    maxEntries: TURN_ADVANCEMENT_MAX_ENTRIES,
+    overflowPolicy: "evict-oldest",
+    defaultTtlMs: TURN_ADVANCEMENT_TTL_MS,
+  });
+}
+
 async function prepare(
   contributor: TurnContextContributor,
   request: Omit<TurnContextRequest, "signal" | "budgetMs">,
@@ -43,17 +57,10 @@ async function prepare(
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), budgetMs);
   const signal = AbortSignal.any([assemblySignal, timeout.signal]);
-  let rejectAbort: () => void;
-  const aborted = new Promise<never>((_, reject) => {
-    rejectAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", rejectAbort, { once: true });
-  });
   try {
-    signal.throwIfAborted();
-    const result = await Promise.race([
-      aborted,
-      (async () => contributor.prepareTurnContext({ ...request, signal, budgetMs }))(),
-    ]);
+    const result = await raceAbort(signal, () =>
+      Promise.resolve(contributor.prepareTurnContext({ ...request, signal, budgetMs })),
+    );
     if (performance.now() - started > budgetMs) {
       timeout.abort();
       return { status: "timeout", durationMs: performance.now() - started };
@@ -75,15 +82,48 @@ async function prepare(
     };
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener("abort", rejectAbort!);
   }
 }
 
 export class UnifiedContextEngine implements ContextEngine {
   readonly info: ContextEngine["info"];
   readonly compact: ContextEngine["compact"];
+  private readonly getConfig: () => EngineConfig;
+  private receiptsStore?: ReturnType<typeof openReceiptsStore>;
   async ingest() {
     return { ingested: false };
+  }
+  private getReceiptsStore() {
+    return (this.receiptsStore ??= openReceiptsStore(this.host));
+  }
+  private migrateLegacyReceipts(): Promise<void> {
+    if (this.lifecycle.legacyReceiptsMigration) return this.lifecycle.legacyReceiptsMigration;
+    this.lifecycle.legacyReceiptsMigration = (async () => {
+      try {
+        const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
+          namespace: "turn-advancement",
+          retention: "retained",
+        });
+        if (typeof legacy.entries !== "function" || typeof legacy.clear !== "function") return;
+        const rows = await legacy.entries();
+        if (!rows.length) return;
+        const bounded = this.getReceiptsStore();
+        const newest = rows
+          .slice()
+          .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+          .slice(0, TURN_ADVANCEMENT_MAX_ENTRIES)
+          .reverse();
+        for (const row of newest) {
+          await bounded.registerIfAbsent(row.key, row.value ?? true);
+        }
+        await legacy.clear();
+      } catch (error) {
+        this.host.logger.warn(
+          `context-engine: legacy turn-advancement migration skipped: ${String(error)}`,
+        );
+      }
+    })();
+    return this.lifecycle.legacyReceiptsMigration;
   }
   async commitTurn({
     advancementKey,
@@ -91,46 +131,51 @@ export class UnifiedContextEngine implements ContextEngine {
     NonNullable<ContextEngine["commitTurn"]>
   > {
     // The host retries durable advancement even across process restarts. Store only a receipt.
-    const receipts = this.host.runtime.state.openKeyedStoreV2<boolean>({
-      namespace: "turn-advancement",
-      retention: "retained",
-    });
+    await this.migrateLegacyReceipts();
+    const receipts = this.getReceiptsStore();
     const key = createHash("sha256").update(advancementKey).digest("hex");
     const created = await receipts.registerIfAbsent(key, true);
     return { status: created ? "committed" : "duplicate" };
   }
   constructor(
-    private readonly config: EngineConfig,
+    config: EngineConfig | (() => EngineConfig),
     private readonly lifecycle: TurnLifecycle,
     private readonly host: Host,
     private readonly workspaceDir?: string,
     private readonly store?: CompactionStore,
     compactor?: SelectiveCompactor,
   ) {
+    this.getConfig = typeof config === "function" ? config : () => config;
+    const initial = this.getConfig();
     this.info = {
       id: "context-engine",
       name: "Unified Context Engine",
       version: "2026.12.7",
-      ownsCompaction: config.compaction.enabled,
+      ownsCompaction: initial.compaction.enabled,
       transcriptSemantics: {
         currentTurnFence: "before-current-turn-entry-v1",
         turnAdvancementIdempotency: "atomic-idempotent-v1",
       },
     };
-    this.compact = compactor ? compactor.compact.bind(compactor) : delegateCompactionToRuntime;
+    this.compact = compactor
+      ? (p) =>
+          this.getConfig().compaction.enabled
+            ? compactor.compact(p)
+            : delegateCompactionToRuntime(p)
+      : delegateCompactionToRuntime;
   }
 
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
     let base = { messages: params.messages, estimatedTokens: 0 };
     try {
-      const { config, lifecycle } = this;
+      const config = this.getConfig();
+      const { lifecycle } = this;
       const { sessionId, sessionKey, tokenBudget } = params;
       const prompt = params.prompt ?? "";
       const run = lifecycle.capture.lookup(params);
       const promptHash = hashTurnPrompt(prompt);
       const memoKey = (run?.runId ? "run:" + run.runId : "session:" + sessionId) + ":" + promptHash;
-      const memo =
-        this.store && lifecycle.memo(memoKey, sessionId, run?.runId, params.prompt === undefined);
+      const memo = lifecycle.memo(memoKey, sessionId, run?.runId, params.prompt === undefined);
       const state =
         this.store && !lifecycle.disposed
           ? await this.store.get(sessionId).catch(() => undefined)
@@ -156,7 +201,7 @@ export class UnifiedContextEngine implements ContextEngine {
           : base;
       }
       const remember = (message: Params["messages"][number] | null) => {
-        if (this.store) lifecycle.remember(memoKey, sessionId, run?.runId, message);
+        lifecycle.remember(memoKey, sessionId, run?.runId, message);
       };
       if (run?.trigger !== "memory" && (!prompt.trim() || isInternalTurn(prompt))) return base;
       const assemblyId = lifecycle.nextAssemblyId();

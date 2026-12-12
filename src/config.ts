@@ -1,5 +1,9 @@
-import { buildJsonPluginConfigSchema } from "openclaw/plugin-sdk/core";
-import manifest from "../openclaw.plugin.json" with { type: "json" };
+import { readFileSync } from "node:fs";
+import { buildJsonPluginConfigSchema, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+
+const manifest = JSON.parse(
+  readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
+) as { configSchema: Parameters<typeof buildJsonPluginConfigSchema>[0] };
 
 export interface CompactionConfig {
   enabled: boolean;
@@ -69,3 +73,53 @@ export const configSchema: ReturnType<typeof buildJsonPluginConfigSchema> = {
     }
   },
 };
+
+type ConfigHost = Pick<OpenClawPluginApi, "pluginConfig" | "config" | "logger"> & {
+  runtime?: {
+    config?: {
+      current?: () => {
+        plugins?: { entries?: Record<string, { config?: unknown }> };
+      };
+    };
+  };
+};
+
+/** Dynamically resolve live plugin config with reference caching and graceful degradation. */
+export function createConfigReader(api: ConfigHost): () => EngineConfig {
+  const unset = Symbol("unset");
+  let lastValid = parseConfig({});
+  let lastRaw: unknown = unset;
+  let lastFailedRaw: unknown = unset;
+  const readRaw = (): unknown => {
+    const live = (
+      api.runtime?.config?.current?.() as
+        { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined
+    )?.plugins?.entries?.["context-engine"]?.config;
+    if (live !== undefined) return live;
+    const hostCfg = (
+      api.config as { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined
+    )?.plugins?.entries?.["context-engine"]?.config;
+    return hostCfg !== undefined ? hostCfg : api.pluginConfig;
+  };
+  const read = (): EngineConfig => {
+    const raw = readRaw();
+    if (raw === lastRaw) return lastValid;
+    try {
+      const parsed = parseConfig(raw);
+      lastRaw = raw;
+      lastValid = parsed;
+      lastFailedRaw = unset;
+      return parsed;
+    } catch (error) {
+      if (raw !== lastFailedRaw) {
+        lastFailedRaw = raw;
+        api.logger.warn(
+          `context-engine: invalid config ignored, keeping previous valid settings: ${String(error)}`,
+        );
+      }
+      return lastValid;
+    }
+  };
+  read();
+  return read;
+}

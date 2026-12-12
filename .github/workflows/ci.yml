@@ -52,4 +52,5 @@ jobs:
         run: |
           pnpm run build
           pnpm run test:plugin-loader
+          pnpm run test:compaction-loader
           pnpm pack --dry-run

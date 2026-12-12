@@ -103,6 +103,7 @@ export interface TurnContextRegistryV1 {
     contributorId: string;
     runId?: string;
     sessionId: string;
+    /** Retained for cross-plugin (e.g. hindsight-memory) v1 interface compatibility. */
     sessionKey?: string;
     record: TurnContextAttemptRecord;
   }): void;
@@ -115,6 +116,7 @@ export interface TurnContextRegistryV1 {
     contributorId: string;
     runId?: string;
     sessionId?: string;
+    /** Retained for cross-plugin (e.g. hindsight-memory) v1 interface compatibility. */
     sessionKey?: string;
     promptHash?: string;
   }): TurnContextAttemptRecord | undefined;
