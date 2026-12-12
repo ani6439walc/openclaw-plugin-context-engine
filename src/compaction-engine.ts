@@ -186,8 +186,15 @@ export class SelectiveCompactor {
     )
       return;
     if (!this.getConfig().enabled) {
-      if (existing) await this.store.save(state, p.abortSignal).catch(() => {});
-      else await this.store.delete(p.sessionId).catch(() => {});
+      // Roll back the undelivered revision inside the per-session queue without the caller's
+      // abortSignal so simultaneous cancellation + disable cannot skip rollback.
+      try {
+        const restored = existing ? await this.store.save(state) : false;
+        if (!restored) await this.store.delete(p.sessionId);
+      } catch (error) {
+        this.store.evict(p.sessionId);
+        throw error;
+      }
       return;
     }
     return {
