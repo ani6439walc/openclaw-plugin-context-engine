@@ -36,18 +36,25 @@ export function isMidTurn(msg: unknown) {
       (msg.role === "assistant" && Array.isArray(msg.content) && msg.content.some(isToolCall)))
   );
 }
-const resultFingerprintCache = new WeakMap<Fields, string>();
-const callFingerprintCache = new WeakMap<Fields, WeakMap<Fields, string>>();
+export interface FingerprintCache {
+  results: WeakMap<Fields, string>;
+  calls: WeakMap<Fields, WeakMap<Fields, string>>;
+}
+export function createFingerprintCache(): FingerprintCache {
+  return { results: new WeakMap(), calls: new WeakMap() };
+}
 
 // Exclude provider-assigned IDs and transient argument buffers. A canonical JSON
 // encoding also tolerates adapters reordering object keys between processes.
-export function replayFingerprint(message: Fields, block?: Fields) {
-  if (block) {
-    const cached = callFingerprintCache.get(message)?.get(block);
-    if (cached !== undefined) return cached;
-  } else {
-    const cached = resultFingerprintCache.get(message);
-    if (cached !== undefined) return cached;
+export function replayFingerprint(message: Fields, block?: Fields, cache?: FingerprintCache) {
+  if (cache) {
+    if (block) {
+      const cached = cache.calls.get(message)?.get(block);
+      if (cached !== undefined) return cached;
+    } else {
+      const cached = cache.results.get(message);
+      if (cached !== undefined) return cached;
+    }
   }
   const payload = block ? block[argsField(block)] : message.content;
   const canonical = JSON.stringify(payload, (_key, value) =>
@@ -73,15 +80,17 @@ export function replayFingerprint(message: Fields, block?: Fields) {
       ]),
     )
     .digest("hex");
-  if (block) {
-    let byBlock = callFingerprintCache.get(message);
-    if (!byBlock) {
-      byBlock = new WeakMap();
-      callFingerprintCache.set(message, byBlock);
+  if (cache) {
+    if (block) {
+      let byBlock = cache.calls.get(message);
+      if (!byBlock) {
+        byBlock = new WeakMap();
+        cache.calls.set(message, byBlock);
+      }
+      byBlock.set(block, digest);
+    } else {
+      cache.results.set(message, digest);
     }
-    byBlock.set(block, digest);
-  } else {
-    resultFingerprintCache.set(message, digest);
   }
   return digest;
 }
@@ -95,6 +104,7 @@ function resolveParts(
   anchors: Record<string, PrunedAnchorRecord>,
   isCall: boolean,
   accounting: boolean,
+  cache?: FingerprintCache,
 ) {
   const byFingerprint = new Map<string, PrunedAnchorRecord | null>();
   const names = new Set<string>();
@@ -110,7 +120,7 @@ function resolveParts(
     count(ids, item.id);
     const name = isCall ? item.part.name : item.message.toolName;
     if (!names.has(safeToolName(name))) continue;
-    const digest = replayFingerprint(item.message, isCall ? item.part : undefined);
+    const digest = replayFingerprint(item.message, isCall ? item.part : undefined, cache);
     digests.set(item, digest);
     count(fingerprints, digest);
   }
@@ -136,6 +146,7 @@ export function safeToolName(name: unknown) {
 }
 type Projection = {
   replayAccounting?: boolean;
+  fingerprintCache?: FingerprintCache;
   sessionKey?: string;
   sessionId: string;
   availableTools?: ReadonlySet<string>;
@@ -170,12 +181,19 @@ export function projectCompactedMessages(
     if (hasCalls && m.role === "assistant" && Array.isArray(m.content))
       for (const b of m.content) if (isToolCall(b)) calls.push({ message: m, part: b, id: b.id });
   }
-  const callMatches = resolveParts(calls, state.prunedToolCalls, true, !!ctx.replayAccounting);
+  const callMatches = resolveParts(
+    calls,
+    state.prunedToolCalls,
+    true,
+    !!ctx.replayAccounting,
+    ctx.fingerprintCache,
+  );
   const resultMatches = resolveParts(
     results,
     state.prunedToolResults,
     false,
     !!ctx.replayAccounting,
+    ctx.fingerprintCache,
   );
   let output = messages;
   for (const [i, original] of messages.entries()) {

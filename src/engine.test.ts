@@ -350,7 +350,7 @@ it("limits the wrapper to available history headroom and records skipped if it c
   await engine.assemble({ ...params, tokenBudget: 1 });
   expect(attempt("big")?.status).toBe("skipped");
   expect(fn).not.toHaveBeenCalled();
-  const result = await engine.assemble({ ...params, prompt: "ask-fit", tokenBudget: 250 });
+  const result = await engine.assemble({ ...params, tokenBudget: 250 });
   expect(result.estimatedTokens).toBeLessThanOrEqual(250);
   expect(JSON.stringify(result.messages)).toContain("[truncated]");
   expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("truncated"));
@@ -473,8 +473,11 @@ it("uses bounded turn-advancement store and migrates legacy retained receipts on
     { key: "k-old", value: true, createdAt: 100 },
     { key: "k-new", value: true, createdAt: 200 },
   ];
-  const legacyClear = vi.fn(async () => {
-    legacyEntries.length = 0;
+  const legacyDeleteKeys = vi.fn(async (keys: string[]) => {
+    for (const k of keys) {
+      const idx = legacyEntries.findIndex((e) => e.key === k);
+      if (idx >= 0) legacyEntries.splice(idx, 1);
+    }
   });
   const openCalls: Record<string, unknown>[] = [];
   let engine!: UnifiedContextEngine;
@@ -486,7 +489,8 @@ it("uses bounded turn-advancement store and migrates legacy retained receipts on
           if (opts.retention === "retained") {
             return {
               entries: async () => legacyEntries.slice(),
-              clear: legacyClear,
+              deleteKeys: legacyDeleteKeys,
+              lookup: async (k: string) => legacyEntries.find((e) => e.key === k)?.value,
               registerIfAbsent: async () => false,
             };
           }
@@ -513,7 +517,7 @@ it("uses bounded turn-advancement store and migrates legacy retained receipts on
   plugin.register!(api as unknown as OpenClawPluginApi);
   expect(await engine.commitTurn({ advancementKey: "turn-1" })).toEqual({ status: "committed" });
   expect(await engine.commitTurn({ advancementKey: "turn-1" })).toEqual({ status: "duplicate" });
-  expect(legacyClear).toHaveBeenCalledTimes(1);
+  expect(legacyDeleteKeys).toHaveBeenCalledWith(["k-old", "k-new"]);
   expect(boundedMap.has("k-old")).toBe(true);
   expect(boundedMap.has("k-new")).toBe(true);
   expect(openCalls).toContainEqual({
@@ -523,6 +527,64 @@ it("uses bounded turn-advancement store and migrates legacy retained receipts on
     overflowPolicy: "evict-oldest",
     defaultTtlMs: 7 * 86_400_000,
   });
+});
+
+it("retries failed legacy receipt migration and still detects legacy duplicates via lookup", async () => {
+  const { createHash } = await import("node:crypto");
+  const legacyKey = createHash("sha256").update("already-accepted").digest("hex");
+  const boundedMap = new Map<string, boolean>();
+  const legacyMap = new Map<string, { key: string; value: boolean; createdAt: number }>([
+    [legacyKey, { key: legacyKey, value: true, createdAt: 100 }],
+  ]);
+  let failEntries = true;
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: (opts: Record<string, unknown>) => {
+          if (opts.retention === "retained") {
+            return {
+              entries: async () => {
+                if (failEntries) throw new Error("transient sqlite busy");
+                return [...legacyMap.values()];
+              },
+              lookup: async (k: string) => legacyMap.get(k)?.value,
+              deleteKeys: async (keys: string[]) => {
+                for (const k of keys) legacyMap.delete(k);
+              },
+            };
+          }
+          return {
+            registerIfAbsent: async (key: string, value: boolean) => {
+              if (boundedMap.has(key)) return false;
+              boundedMap.set(key, value);
+              return true;
+            },
+          };
+        },
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: {},
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+  // First attempt: migration fails, but legacy.lookup() still catches the duplicate!
+  expect(await engine.commitTurn({ advancementKey: "already-accepted" })).toEqual({
+    status: "duplicate",
+  });
+  expect(legacyMap.size).toBe(1);
+  // Second attempt: migration succeeds and cleans up the snapshotted legacy key.
+  failEntries = false;
+  expect(await engine.commitTurn({ advancementKey: "new-turn" })).toEqual({ status: "committed" });
+  expect(legacyMap.size).toBe(0);
+  expect(boundedMap.has(legacyKey)).toBe(true);
 });
 
 it("reads live config updates dynamically and degrades gracefully on invalid config", async () => {

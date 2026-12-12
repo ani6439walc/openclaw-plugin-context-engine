@@ -156,4 +156,41 @@ it("reads dynamic config with reference caching and falls back safely on invalid
   expect(reader()).toBe(first);
   expect(reader()).toBe(first);
   expect(warn).toHaveBeenCalledTimes(2);
+
+  // Removing config from an authoritative live snapshot resets to defaults instead of stale pluginConfig.
+  const staleReader = createConfigReader({
+    pluginConfig: { contributorTimeoutMs: 1234 },
+    config: {},
+    logger: { warn } as any,
+    runtime: {
+      config: {
+        current: () => ({ plugins: { entries: {} } }),
+      },
+    },
+  });
+  expect(staleReader().contributorTimeoutMs).toBe(23000);
+
+  // Throwing runtime.config.current() degrades gracefully to last valid config and warns once.
+  let shouldThrow = false;
+  const throwWarn = vi.fn();
+  const throwingReader = createConfigReader({
+    pluginConfig: {},
+    config: {},
+    logger: { warn: throwWarn } as any,
+    runtime: {
+      config: {
+        current: () => {
+          if (shouldThrow) throw new Error("snapshot unavailable");
+          return {
+            plugins: { entries: { "context-engine": { config: { contributorTimeoutMs: 1500 } } } },
+          };
+        },
+      },
+    },
+  });
+  expect(throwingReader().contributorTimeoutMs).toBe(1500);
+  shouldThrow = true;
+  expect(throwingReader().contributorTimeoutMs).toBe(1500);
+  expect(throwingReader().contributorTimeoutMs).toBe(1500);
+  expect(throwWarn).toHaveBeenCalledTimes(1);
 });

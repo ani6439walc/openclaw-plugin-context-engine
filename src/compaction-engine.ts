@@ -9,7 +9,7 @@ import {
   type Candidate,
 } from "./compaction-candidates.js";
 import { scoreCandidates } from "./compaction-decisions.js";
-import { projectCompactedMessages } from "./compaction-projection.js";
+import { createFingerprintCache, projectCompactedMessages } from "./compaction-projection.js";
 import { readWindow, refreshAnchors } from "./compaction-transcript.js";
 import { type CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
 
@@ -57,21 +57,24 @@ export class SelectiveCompactor {
   }
   private async run(p: Params): ReturnType<typeof delegateCompactionToRuntime> {
     p.abortSignal?.throwIfAborted();
+    const cfg = this.getConfig();
     if (
+      cfg.enabled &&
       p.runtimeContext?.preflightCompactionTrigger !== "transcript_bytes" &&
       p.sessionTarget &&
       typeof this.runtime.decisions?.evaluate === "function"
     ) {
       try {
-        const result = await this.select(p);
+        const result = await this.select(p, cfg);
         if (result) return result;
       } catch {
         p.abortSignal?.throwIfAborted();
       }
     }
     p.abortSignal?.throwIfAborted();
-    const cfg = this.getConfig();
-    if (!cfg.fallbackToRuntime) return { ok: false, compacted: false, reason: "jev-not-converged" };
+    const latestCfg = this.getConfig();
+    if (latestCfg.enabled && !latestCfg.fallbackToRuntime)
+      return { ok: false, compacted: false, reason: "jev-not-converged" };
     const fallback = await delegateCompactionToRuntime(p);
     if (fallback.ok && fallback.compacted) {
       const ids = new Set([
@@ -83,8 +86,7 @@ export class SelectiveCompactor {
     }
     return fallback;
   }
-  private async select(p: Params) {
-    const cfg = this.getConfig();
+  private async select(p: Params, cfg: CompactionConfig) {
     const agentId = p.agentId ?? p.sessionTarget?.agentId;
     const target = {
       agentId,
@@ -113,7 +115,8 @@ export class SelectiveCompactor {
     )
       return;
     const raw = window.messages.map((e) => e.message);
-    const projection = { ...p, replayAccounting: true };
+    const fingerprintCache = createFingerprintCache();
+    const projection = { ...p, replayAccounting: true, fingerprintCache };
     const projected = projectCompactedMessages(raw, state, projection);
     const tokensBefore = window.compactionSummaryTokens + estimateTokens(projected);
     const budget = p.tokenBudget ?? p.runtimeSettings?.limits?.promptTokenBudget;
@@ -140,7 +143,7 @@ export class SelectiveCompactor {
         },
       };
     const split = protectedSplit(projected, tokensBefore, cfg);
-    const units = candidates(window.messages.slice(0, split), state, cfg, now);
+    const units = candidates(window.messages.slice(0, split), state, cfg, now, fingerprintCache);
     if (!units.length) return;
     const boundary = window.messages[split].entryId;
     const count = (s: CompactionStateV1) =>

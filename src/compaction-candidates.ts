@@ -8,6 +8,7 @@ import {
   replayFingerprint,
   safeToolName,
   type Fields,
+  type FingerprintCache,
 } from "./compaction-projection.js";
 import type { CompactionStateV1, PrunedAnchorRecord } from "./compaction-state.js";
 import type { ActiveMessage } from "./compaction-transcript.js";
@@ -54,6 +55,7 @@ export function candidates(
   state: CompactionStateV1,
   cfg: CompactionConfig,
   now: number,
+  fingerprintCache?: FingerprintCache,
 ) {
   const units = new Map<string, Candidate>();
   function add(
@@ -80,7 +82,7 @@ export function candidates(
       toolName: safeToolName(name),
       originalChars: body.length,
       prunedAtMs: now,
-      replayFingerprint: replayFingerprint(message, block),
+      replayFingerprint: replayFingerprint(message, block, fingerprintCache),
     };
     unit.chars += body.length;
     unit.preview = preview(

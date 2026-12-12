@@ -87,25 +87,45 @@ type ConfigHost = Pick<OpenClawPluginApi, "pluginConfig" | "config" | "logger"> 
 /** Dynamically resolve live plugin config with reference caching and graceful degradation. */
 export function createConfigReader(api: ConfigHost): () => EngineConfig {
   const unset = Symbol("unset");
+  const missingEntry = Symbol("missingEntry");
   let lastValid = parseConfig({});
   let lastRaw: unknown = unset;
   let lastFailedRaw: unknown = unset;
-  const readRaw = (): unknown => {
-    const live = (
-      api.runtime?.config?.current?.() as
-        { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined
-    )?.plugins?.entries?.["context-engine"]?.config;
-    if (live !== undefined) return live;
-    const hostCfg = (
-      api.config as { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined
-    )?.plugins?.entries?.["context-engine"]?.config;
-    return hostCfg !== undefined ? hostCfg : api.pluginConfig;
+  let snapshotFailed = false;
+  const readRaw = (): { ok: true; value: unknown } | { ok: false; error: unknown } => {
+    try {
+      const currentFn = api.runtime?.config?.current;
+      if (typeof currentFn === "function") {
+        const snapshot = currentFn() as
+          { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined;
+        if (snapshot && typeof snapshot === "object") {
+          // Live snapshot is authoritative: an omitted entry resets to defaults ({}),
+          // instead of resurrecting stale startup api.pluginConfig.
+          const live = snapshot.plugins?.entries?.["context-engine"]?.config;
+          return { ok: true, value: live === undefined ? missingEntry : live };
+        }
+      }
+      return { ok: true, value: api.pluginConfig ?? missingEntry };
+    } catch (error) {
+      return { ok: false, error };
+    }
   };
   const read = (): EngineConfig => {
-    const raw = readRaw();
+    const sample = readRaw();
+    if (!sample.ok) {
+      if (!snapshotFailed) {
+        snapshotFailed = true;
+        api.logger.warn(
+          `context-engine: failed reading live config, keeping previous valid settings: ${String(sample.error)}`,
+        );
+      }
+      return lastValid;
+    }
+    snapshotFailed = false;
+    const raw = sample.value;
     if (raw === lastRaw) return lastValid;
     try {
-      const parsed = parseConfig(raw);
+      const parsed = parseConfig(raw === missingEntry ? {} : raw);
       lastRaw = raw;
       lastValid = parsed;
       lastFailedRaw = unset;

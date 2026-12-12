@@ -96,17 +96,25 @@ export class UnifiedContextEngine implements ContextEngine {
   private getReceiptsStore() {
     return (this.receiptsStore ??= openReceiptsStore(this.host));
   }
-  private migrateLegacyReceipts(): Promise<void> {
+  private migrateLegacyReceipts(): Promise<boolean> {
+    if (this.lifecycle.legacyReceiptsMigrated) return Promise.resolve(true);
     if (this.lifecycle.legacyReceiptsMigration) return this.lifecycle.legacyReceiptsMigration;
-    this.lifecycle.legacyReceiptsMigration = (async () => {
+    let job!: Promise<boolean>;
+    job = (async (): Promise<boolean> => {
       try {
         const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
           namespace: "turn-advancement",
           retention: "retained",
         });
-        if (typeof legacy.entries !== "function" || typeof legacy.clear !== "function") return;
+        if (typeof legacy.entries !== "function") {
+          this.lifecycle.legacyReceiptsMigrated = true;
+          return true;
+        }
         const rows = await legacy.entries();
-        if (!rows.length) return;
+        if (!rows.length) {
+          this.lifecycle.legacyReceiptsMigrated = true;
+          return true;
+        }
         const bounded = this.getReceiptsStore();
         const newest = rows
           .slice()
@@ -116,14 +124,30 @@ export class UnifiedContextEngine implements ContextEngine {
         for (const row of newest) {
           await bounded.registerIfAbsent(row.key, row.value ?? true);
         }
-        await legacy.clear();
+        // Delete only the snapshotted keys so any concurrent write is preserved.
+        const keys = rows.map((row) => row.key);
+        if (typeof legacy.deleteKeys === "function") {
+          await legacy.deleteKeys(keys);
+        } else if (typeof legacy.delete === "function") {
+          for (const k of keys) await legacy.delete(k);
+        } else if (typeof legacy.clear === "function") {
+          await legacy.clear();
+        }
+        this.lifecycle.legacyReceiptsMigrated = true;
+        return true;
       } catch (error) {
         this.host.logger.warn(
-          `context-engine: legacy turn-advancement migration skipped: ${String(error)}`,
+          `context-engine: legacy turn-advancement migration deferred: ${String(error)}`,
         );
+        return false;
+      } finally {
+        if (this.lifecycle.legacyReceiptsMigration === job) {
+          this.lifecycle.legacyReceiptsMigration = undefined;
+        }
       }
     })();
-    return this.lifecycle.legacyReceiptsMigration;
+    this.lifecycle.legacyReceiptsMigration = job;
+    return job;
   }
   async commitTurn({
     advancementKey,
@@ -131,9 +155,22 @@ export class UnifiedContextEngine implements ContextEngine {
     NonNullable<ContextEngine["commitTurn"]>
   > {
     // The host retries durable advancement even across process restarts. Store only a receipt.
-    await this.migrateLegacyReceipts();
+    const migrated = await this.migrateLegacyReceipts();
     const receipts = this.getReceiptsStore();
     const key = createHash("sha256").update(advancementKey).digest("hex");
+    if (!migrated) {
+      const legacy = this.host.runtime.state.openKeyedStoreV2<boolean>({
+        namespace: "turn-advancement",
+        retention: "retained",
+      });
+      if (typeof legacy.lookup === "function") {
+        const existing = await legacy.lookup(key).catch(() => undefined);
+        if (existing !== undefined) {
+          await receipts.registerIfAbsent(key, true);
+          return { status: "duplicate" };
+        }
+      }
+    }
     const created = await receipts.registerIfAbsent(key, true);
     return { status: created ? "committed" : "duplicate" };
   }
@@ -157,12 +194,7 @@ export class UnifiedContextEngine implements ContextEngine {
         turnAdvancementIdempotency: "atomic-idempotent-v1",
       },
     };
-    this.compact = compactor
-      ? (p) =>
-          this.getConfig().compaction.enabled
-            ? compactor.compact(p)
-            : delegateCompactionToRuntime(p)
-      : delegateCompactionToRuntime;
+    this.compact = compactor ? compactor.compact.bind(compactor) : delegateCompactionToRuntime;
   }
 
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
@@ -177,7 +209,7 @@ export class UnifiedContextEngine implements ContextEngine {
       const memoKey = (run?.runId ? "run:" + run.runId : "session:" + sessionId) + ":" + promptHash;
       const memo = lifecycle.memo(memoKey, sessionId, run?.runId, params.prompt === undefined);
       const state =
-        this.store && !lifecycle.disposed
+        this.store && config.compaction.enabled && !lifecycle.disposed
           ? await this.store.get(sessionId).catch(() => undefined)
           : undefined;
       if (lifecycle.disposed || !config.enabled) {
@@ -225,7 +257,6 @@ export class UnifiedContextEngine implements ContextEngine {
         return base;
       }
       if (headroom < config.minHeadroomTokens || headroom * 4 < MIN_ENVELOPE_CHARS) {
-        remember(null);
         for (const { id } of contributors) mark(id, "skipped");
         this.host.logger.debug?.(JSON.stringify({ assemblyId, reason: "skipped_budget_tight" }));
         return base;
