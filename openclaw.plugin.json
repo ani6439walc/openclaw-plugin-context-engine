@@ -1,7 +1,7 @@
 {
   "id": "context-engine",
   "name": "Unified Context Engine",
-  "version": "2026.12.7",
+  "version": "2026.12.10",
   "kind": "context-engine",
   "contextEngineIds": ["context-engine"],
   "configSchema": {

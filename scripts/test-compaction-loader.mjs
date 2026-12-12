@@ -76,6 +76,8 @@ const server = createServer(async (req, res) => {
       }),
     };
   step++;
+  const isCompactionSummaryRequest =
+    phase === "FALLBACK" || JSON.stringify(body.messages ?? []).includes("## Goal");
   const delta = call
     ? {
         role: "assistant",
@@ -85,7 +87,28 @@ const server = createServer(async (req, res) => {
       }
     : {
         role: "assistant",
-        content: phase === "FALLBACK" ? "Condensed fixture history for the next turn." : "ack",
+        content: isCompactionSummaryRequest
+          ? [
+              "## Goal",
+              "Condensed fixture history for the next turn.",
+              "## Pending asks",
+              "None.",
+              "## In progress",
+              "None.",
+              "## Next",
+              "Continue the fixture turn.",
+              "## Done",
+              "Completed earlier fixture turns.",
+              "## Decisions",
+              "Use native runtime fallback compaction.",
+              "## Constraints",
+              "None.",
+              "## Exact identifiers",
+              "agent:main:compaction-fixture",
+              "## Unverified",
+              "None.",
+            ].join("\n")
+          : "ack",
       };
   // Parallel calls share the assistant timestamp, tool name and payload. Their
   // rewritten IDs cannot disambiguate the two canonical argument anchors.
@@ -410,10 +433,12 @@ try {
   config.agents.defaults.compaction.maxActiveTranscriptBytes = 1;
   writeFileSync(env.OPENCLAW_CONFIG_PATH, JSON.stringify(config), { mode: 0o600 });
   await startFixtureGateway();
-  const beforeBytes = decisionCount();
+  // OpenClaw 2026.12.10 removed runtimeContext.preflightCompactionTrigger="transcript_bytes"
+  // and enforces maxActiveTranscriptBytes at assembly time via boundContextEngineAssembly.
+  // A follow-up compact(byteKey) therefore evaluates selective compaction normally, falls back
+  // to native runtime compaction when nothing further can be reclaimed, and clears saved state.
   const byteFallback = await compact(byteKey);
   assert.ok(byteFallback.compacted);
-  assert.equal(decisionCount(), beforeBytes);
   assert.equal(states().length, 0);
   console.log(
     JSON.stringify({
