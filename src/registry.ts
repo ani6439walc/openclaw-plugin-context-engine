@@ -92,11 +92,11 @@ export interface TurnContextAttemptRecord {
 export interface TurnContextRegistryV1 {
   readonly version: 1;
   /**
-   * Register a contributor with an internal monotonic generation token so an
-   * outdated `unregister()` cannot remove a newer plugin reload's registration.
+   * Register a contributor for its ID. The returned callback idempotently
+   * removes this registration, revealing the previous one if it is still active.
    */
   register(contributor: TurnContextContributor): () => void;
-  /** Deterministic snapshot sorted by `(priority asc, id asc)`. */
+  /** Latest active registration per ID, sorted by `(priority asc, id asc)`. */
   list(): readonly TurnContextContributor[];
   /** Records that CE attempted `contributorId` for this turn (including skip/timeout/error). */
   markAttempted(params: {
@@ -150,7 +150,7 @@ export function getOrCreateTurnContextRegistry(): TurnContextRegistryV1 {
   if (isRegistry(existing)) return existing;
 
   let generation = 0;
-  const registrations = new Map<string, { token: number; contributor: TurnContextContributor }>();
+  const registrations = new Map<string, { token: number; contributor: TurnContextContributor }[]>();
   type Attempt = Parameters<TurnContextRegistryV1["markAttempted"]>[0];
   let attempts: Attempt[] = [];
   const prune = (now: number) => {
@@ -160,16 +160,24 @@ export function getOrCreateTurnContextRegistry(): TurnContextRegistryV1 {
     version: 1,
     register(contributor) {
       const token = ++generation;
-      registrations.set(contributor.id, { token, contributor });
+      const { id } = contributor;
+      const stack = registrations.get(id) ?? [];
+      stack.push({ token, contributor });
+      registrations.set(id, stack);
       return () => {
-        if (registrations.get(contributor.id)?.token === token)
-          registrations.delete(contributor.id);
+        const currentStack = registrations.get(id);
+        if (!currentStack) return;
+        const index = currentStack.findIndex((entry) => entry.token === token);
+        if (index === -1) return;
+        currentStack.splice(index, 1);
+        if (currentStack.length === 0) registrations.delete(id);
       };
     },
     list() {
-      return Array.from(registrations.values(), ({ contributor }) => contributor).sort(
-        (a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-      );
+      return Array.from(
+        registrations.values(),
+        (stack) => stack[stack.length - 1]!.contributor,
+      ).sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     },
     markAttempted(attempt) {
       prune(Date.now());
