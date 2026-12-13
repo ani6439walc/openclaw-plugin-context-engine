@@ -19,10 +19,12 @@ configuration, and the turn lifecycle.
   and persisted `modelPromptProjection`.
 - `src/compaction-engine.ts` coordinates transcript reads, candidate selection,
   Decision scoring, projection, and anchor state in the `src/compaction-*.ts`
-  modules. The host handles compaction by default. Turning on
-  `compaction.enabled` requires a plugin reload to create the store and
-  compactor. Turning it off takes effect dynamically, including in
-  `info.ownsCompaction`. If selective compaction cannot converge, the engine
+  modules. The host handles compaction by default. Enabling
+  `compaction.enabled` requires a plugin reload only if it was disabled at
+  registration, so the reload can create the store and compactor. If it was
+  enabled at registration, disabling and re-enabling it live reuses the
+  existing compactor. `info.ownsCompaction` reads the current flag whenever a
+  compactor exists. If selective compaction cannot converge, the engine
   delegates to the host unless `fallbackToRuntime` is disabled.
 
 ## Upstream tracking & provenance
