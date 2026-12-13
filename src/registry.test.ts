@@ -71,6 +71,54 @@ describe("turn context registry v1", () => {
     remove();
     expect(registry.list()).toEqual([early, last]);
   });
+  it("restores the previous contributor when a temporary registration unregisters", () => {
+    const registry = getOrCreateTurnContextRegistry();
+    const live = make("same-id", 10);
+    const temporary = make("same-id", 20);
+    const unregisterLive = registry.register(live);
+    const unregisterTemporary = registry.register(temporary);
+
+    expect(registry.list()).toEqual([temporary]);
+    unregisterTemporary();
+    expect(registry.list()).toEqual([live]);
+    unregisterLive();
+    expect(registry.list()).toEqual([]);
+  });
+
+  it("keeps a newer contributor when an older registration unregisters twice", () => {
+    const registry = getOrCreateTurnContextRegistry();
+    const old = make("same-id", 10);
+    const current = make("same-id", 20);
+    const unregisterOld = registry.register(old);
+    const unregisterCurrent = registry.register(current);
+
+    unregisterOld();
+    expect(registry.list()).toEqual([current]);
+    unregisterOld();
+    expect(registry.list()).toEqual([current]);
+    unregisterCurrent();
+    expect(registry.list()).toEqual([]);
+    unregisterCurrent();
+    expect(registry.list()).toEqual([]);
+  });
+
+  it("removes a middle registration without restoring it later", () => {
+    const registry = getOrCreateTurnContextRegistry();
+    const first = make("same-id", 10);
+    const middle = make("same-id", 20);
+    const last = make("same-id", 30);
+    const unregisterFirst = registry.register(first);
+    const unregisterMiddle = registry.register(middle);
+    const unregisterLast = registry.register(last);
+
+    unregisterMiddle();
+    expect(registry.list()).toEqual([last]);
+    unregisterLast();
+    expect(registry.list()).toEqual([first]);
+    unregisterFirst();
+    expect(registry.list()).toEqual([]);
+  });
+
   it("hashes trimmed UTF-8 prompt bytes as the leading SHA-256 hex digits", () => {
     expect(hashTurnPrompt("  abc\n")).toBe("ba7816bf8f01cfea");
     expect(hashTurnPrompt("a b")).not.toBe(hashTurnPrompt("a  b"));

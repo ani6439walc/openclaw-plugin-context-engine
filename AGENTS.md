@@ -11,8 +11,10 @@ configuration, and the turn lifecycle.
   [manifest](openclaw.plugin.json) and README.
 - `src/registry.ts` implements `TurnContextRegistryV1` at
   `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. Keep the
-  interface compatible with contributors loaded in either order. The attempt
-  ledger lets prompt hooks yield after an engine attempt.
+  interface and registration behavior compatible with both contributor plugins.
+  Each ID keeps a stack of active registrations. Disposal removes only its
+  own registration and restores the previous active contributor if it removed
+  the top entry. The attempt ledger lets prompt hooks yield after an engine attempt.
 - `src/engine.ts`, `src/run-context-capture.ts`, and `src/envelope.ts` handle
   concurrent contributor dispatch, run identity, the turn-only envelope, and
   durable advancement receipts. Keep envelopes out of the canonical transcript
