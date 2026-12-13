@@ -1,0 +1,54 @@
+# Unified Context Engine contributor guide
+
+Context Engine assembles temporary context for the current user turn and offers
+opt-in selective compaction. The [README](README.md) covers installation,
+configuration, and the turn lifecycle.
+
+## Source and runtime boundaries
+
+- `src/index.ts` registers the engine and lifecycle hooks. `src/config.ts`
+  reads live settings. Keep its defaults and bounds aligned with the
+  [manifest](openclaw.plugin.json) and README.
+- `src/registry.ts` implements `TurnContextRegistryV1` at
+  `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. Keep the
+  interface compatible with contributors loaded in either order. The attempt
+  ledger lets prompt hooks yield after an engine attempt.
+- `src/engine.ts`, `src/run-context-capture.ts`, and `src/envelope.ts` handle
+  concurrent contributor dispatch, run identity, the turn-only envelope, and
+  durable advancement receipts. Keep envelopes out of the canonical transcript
+  and persisted `modelPromptProjection`.
+- `src/compaction-engine.ts` coordinates transcript reads, candidate selection,
+  Decision scoring, projection, and anchor state in the `src/compaction-*.ts`
+  modules. The host handles compaction by default. Turning on
+  `compaction.enabled` requires a plugin reload to create the store and
+  compactor. Turning it off takes effect dynamically, including in
+  `info.ownsCompaction`. If selective compaction cannot converge, the engine
+  delegates to the host unless `fallbackToRuntime` is disabled.
+
+## Upstream tracking & provenance
+
+This is an original standalone plugin with no upstream plugin fork. On OpenClaw
+upgrades, check the host's ContextEngine SDK, including
+`delegateCompactionToRuntime`, transcript fencing and atomic turn advancement,
+and `api.runtime.state.openKeyedStoreV2`.
+
+The v1 registry implementation and tests in `f164efc` share code with the
+locally developed Hindsight Memory [contributor integration][hindsight-v1]
+(`11098ae`). That contributor was added after Hindsight Memory imported the
+Vectorize integration. This repository retains the Vectorize notice in
+[LICENSE](LICENSE) alongside the shared code.
+
+[hindsight-v1]: https://github.com/ani6439walc/openclaw-plugin-hindsight-memory/commit/11098ae
+
+## Local verification
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm test
+pnpm run build
+pnpm run test:plugin-loader
+pnpm run test:compaction-loader
+pnpm exec prettier --check .
+pnpm pack --dry-run
+```
