@@ -41,6 +41,9 @@ Engine, Skill Harness, and Hindsight Memory together. Stack behavior takes effec
 when an updated plugin initializes the registry first. If the Gateway already
 has a single-slot registry, fully restart the Gateway process after updating all
 three plugins so an updated plugin initializes the new registry.
+If you cannot confirm which plugin first initialized the global registry in the
+current process, fully restart the Gateway after updating all three plugins to
+avoid reusing a single-slot registry.
 
 ## Engine settings
 
