@@ -709,3 +709,31 @@ it("reads live config updates dynamically and degrades gracefully on invalid con
   expect((await engine.assemble({ ...params, prompt: "p4" })).messages).toEqual([]);
   expect(logger.warn).toHaveBeenCalledTimes(1);
 });
+
+it("admits whole blocks after normal context, skipping only those that do not fit", async () => {
+  const { engine, add, attempt, capture } = setup({ maxInjectedChars: 1000 });
+  add(
+    "large",
+    async (r) => ({
+      ephemeralContext: r.supportsAtomicContext ? "PRIVATE".repeat(200) : "legacy",
+      atomic: true,
+    }),
+    1,
+  );
+  add("small", async () => ({ ephemeralContext: "WHOLE", atomic: true }), 2);
+  add("normal", async () => ({ ephemeralContext: "NORMAL" }), 30);
+  capture();
+  const output = JSON.stringify((await engine.assemble(params)).messages);
+  expect(output).not.toMatch(/PRIVATE|legacy|truncated/);
+  expect(output).toContain("NORMAL");
+  expect(output).toContain("WHOLE");
+  expect(output.indexOf("NORMAL")).toBeLessThan(output.indexOf("WHOLE"));
+  expect(attempt("large", "r1")?.status).toBe("skipped");
+  expect(attempt("small", "r1")?.status).toBe("injected");
+});
+it("omits an oversized atomic-only result without adding an empty envelope", async () => {
+  const { engine, add, capture } = setup({ maxInjectedChars: 24000, minHeadroomTokens: 0 });
+  add("only", async () => ({ ephemeralContext: "x".repeat(4000), atomic: true }));
+  capture();
+  expect((await engine.assemble({ ...params, tokenBudget: 600 })).messages).toEqual([]);
+});

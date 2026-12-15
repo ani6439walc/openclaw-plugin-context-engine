@@ -13,6 +13,7 @@ import {
   stripEnvelopes,
   isEnvelopeMessage,
   MIN_ENVELOPE_CHARS,
+  ENVELOPE_OVERHEAD,
 } from "./envelope.js";
 import {
   hashTurnPrompt,
@@ -30,7 +31,7 @@ function providerId(settings: Params["runtimeSettings"]): string | undefined {
 }
 
 type Status = TurnContextAttemptRecord["status"];
-type Prepared = { status: Status; text?: string; durationMs: number };
+type Prepared = { atomic?: boolean; status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
 
 const TURN_ADVANCEMENT_MAX_ENTRIES = 8192;
@@ -68,6 +69,7 @@ async function prepare(
     const text = result?.ephemeralContext?.trim();
     return {
       text,
+      atomic: result?.atomic === true,
       status: text
         ? "injected"
         : result?.telemetry?.status === "timeout" || result?.telemetry?.status === "error"
@@ -277,6 +279,7 @@ export class UnifiedContextEngine implements ContextEngine {
       const start = performance.now();
       const deadline = start + config.totalTimeoutMs;
       const request = {
+        supportsAtomicContext: true,
         assemblyId,
         sessionId,
         sessionKey,
@@ -302,26 +305,37 @@ export class UnifiedContextEngine implements ContextEngine {
           }),
         );
         if (controller.signal.aborted) return base;
+        const maxChars = Math.min(config.maxInjectedChars, headroom * 4);
         const blocks: string[] = [];
+        const whole: Array<{ index: number; text: string }> = [];
+        let used = ENVELOPE_OVERHEAD;
         const timings = outcomes.map((outcome, index) => {
           const contributorId = contributors[index].id;
-          const { status, text, durationMs }: Prepared =
+          const { status, text, durationMs, atomic }: Prepared =
             outcome.status === "fulfilled"
               ? outcome.value
               : { status: "error", durationMs: performance.now() - start };
-          mark(contributorId, status);
-          if (text) blocks.push(text);
+          if (atomic && text) whole.push({ index, text });
+          else if (text) {
+            used += text.length + (blocks.length ? 2 : 0);
+            blocks.push(text);
+          }
           if (status === "error" || status === "timeout")
             this.host.logger.warn(
               JSON.stringify({ assemblyId, contributorId, reason: status, durationMs }),
             );
           return { contributorId, status, durationMs };
         });
-        const envelope = buildEnvelope(
-          blocks,
-          Math.min(config.maxInjectedChars, headroom * 4),
-          config.ephemeralCacheOptOut,
-        );
+        // Never let a later truncation marker split an atomic contribution.
+        for (const { index, text } of whole) {
+          const size = text.length + (blocks.length ? 2 : 0);
+          if (used + size <= maxChars) {
+            blocks.push(text);
+            used += size;
+          } else timings[index].status = "skipped";
+        }
+        for (const { contributorId, status } of timings) mark(contributorId, status);
+        const envelope = buildEnvelope(blocks, maxChars, config.ephemeralCacheOptOut);
         remember(envelope?.message ?? null);
         if (envelope?.truncated)
           this.host.logger.warn(JSON.stringify({ assemblyId, reason: "truncated" }));
