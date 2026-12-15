@@ -85,3 +85,7 @@ pnpm pack --dry-run
 ```
 
 The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. It removes the fixture after the check.
+
+## All-or-nothing context
+
+A v1 contributor that needs intact output should return nothing unless the request advertises `supportsAtomicContext`. Return `{ ephemeralContext, atomic: true }` to reserve the entire trimmed block or omit it. Ordinary blocks keep their existing truncation rules and take precedence. Atomic blocks then use the remaining UTF-16 budget in their relative priority order, including separator cost. Skipped items report `skipped` and do not exclude smaller later items.
