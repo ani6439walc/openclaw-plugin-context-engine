@@ -7,7 +7,8 @@ const PREFIX =
   "\nTurn-scoped context assembled for the upcoming user message (ephemeral, not part of user input).\n\n";
 const SUFFIX = "\n" + CLOSE;
 const TRUNCATED = "\n[truncated]";
-export const MIN_ENVELOPE_CHARS = PREFIX.length + SUFFIX.length + TRUNCATED.length + 1;
+export const ENVELOPE_OVERHEAD = PREFIX.length + SUFFIX.length;
+export const MIN_ENVELOPE_CHARS = ENVELOPE_OVERHEAD + TRUNCATED.length + 1;
 
 const markers = [
   "[Subagent Context]",
@@ -50,7 +51,7 @@ export function buildEnvelope(
     .filter(Boolean)
     .join("\n\n");
   if (!body || maxChars < MIN_ENVELOPE_CHARS) return;
-  const limit = maxChars - PREFIX.length - SUFFIX.length;
+  const limit = maxChars - ENVELOPE_OVERHEAD;
   const truncated = body.length > limit;
   if (truncated) {
     let end = limit - TRUNCATED.length;
