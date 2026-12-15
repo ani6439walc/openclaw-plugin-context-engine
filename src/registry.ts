@@ -27,6 +27,8 @@ export interface TurnContextRunMetadata {
 }
 
 export interface TurnContextRequest {
+  /** A contributor requiring all-or-nothing insertion must check this capability. */
+  supportsAtomicContext?: boolean;
   /** Monotonic per-assemble invocation ID for logging and correlation. */
   assemblyId: string;
   sessionId: string;
@@ -53,6 +55,8 @@ export interface TurnContextRequest {
 }
 
 export interface TurnContextContribution {
+  /** Offer the entire trimmed result only after ordinary blocks, or omit it. */
+  atomic?: boolean;
   /**
    * Ephemeral turn-only context text (e.g. `<hindsight_memory_plugin>...</hindsight_memory_plugin>`
    * or `<skill_harness_plugin>...</skill_harness_plugin>`). Injected ONLY into the current turn's
