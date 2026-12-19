@@ -35,7 +35,7 @@ This is an original standalone plugin with no upstream plugin fork. On OpenClaw
 upgrades, check the host's ContextEngine SDK, including
 `delegateCompactionToRuntime`, transcript fencing and atomic turn advancement,
 and `api.runtime.state.openKeyedStoreV2`. The package compatibility pins and
-local verification target OpenClaw `2026.12.12`.
+local verification target OpenClaw `2026.12.15`.
 
 The v1 registry implementation and tests in `f164efc` share code with the
 locally developed Hindsight Memory [contributor integration][hindsight-v1]
