@@ -5,5 +5,5 @@ allowBuilds:
   openclaw: true
   protobufjs: true
 minimumReleaseAgeExclude:
-  - openclaw@2026.12.15
-  - "@openclaw/ai@2026.12.15"
+  - "@openclaw/ai@2026.12.18"
+  - openclaw@2026.12.18

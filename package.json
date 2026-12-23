@@ -1,6 +1,6 @@
 {
   "name": "context-engine",
-  "version": "2026.12.15",
+  "version": "2026.12.18",
   "type": "module",
   "repository": {
     "type": "git",
@@ -11,24 +11,24 @@
       "./dist/index.js"
     ],
     "compat": {
-      "pluginApi": ">=2026.12.15",
-      "minGatewayVersion": "2026.12.15"
+      "pluginApi": ">=2026.12.18",
+      "minGatewayVersion": "2026.12.18"
     },
     "build": {
-      "openclawVersion": "2026.12.15",
-      "pluginSdkVersion": "2026.12.15"
+      "openclawVersion": "2026.12.18",
+      "pluginSdkVersion": "2026.12.18"
     }
   },
   "packageManager": "pnpm@12.15.0",
   "peerDependencies": {
-    "openclaw": "2026.12.15"
+    "openclaw": "2026.12.18"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
     "typescript": "7.1.2",
     "vitest": "5.0.5",
     "prettier": "3.10.2",
-    "openclaw": "2026.12.15"
+    "openclaw": "2026.12.18"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
