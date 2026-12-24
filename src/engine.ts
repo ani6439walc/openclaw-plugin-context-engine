@@ -26,7 +26,7 @@ import {
   type TurnContextContributor,
   type TurnContextRequest,
 } from "./registry.js";
-import { notesIndex, TurnLifecycle } from "./run-context-capture.js";
+import { turnStart, TurnLifecycle } from "./run-context-capture.js";
 
 type Params = Parameters<ContextEngine["assemble"]>[0];
 type Message = Params["messages"][number];
@@ -240,7 +240,7 @@ export class UnifiedContextEngine implements ContextEngine {
       inPlace ||
       (turn &&
         !(replaying && isMidTurn(messages.at(-1))) &&
-        notesIndex(messages, turn) !== undefined);
+        turnStart(messages, turn) !== undefined);
     if (!notes.length || !placeable) return this.assembleContributors(rest);
     // Empty until the budget check. Assembly can end before it, or while it waits.
     const checked: { note?: Message } = {};
@@ -257,7 +257,7 @@ export class UnifiedContextEngine implements ContextEngine {
       : [];
     const index = inPlace
       ? (result.messages.some(isEnvelopeMessage) ? before : stripEnvelopes(before)).length
-      : turn && notesIndex(result.messages, turn);
+      : turn && turnStart(result.messages, turn);
     if (!note || index === undefined || this.lifecycle.disposed) return result;
     return {
       ...result,

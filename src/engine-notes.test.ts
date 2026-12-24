@@ -25,9 +25,15 @@ const both = { modelGuidance: { enabled: true }, runtimeContext: { enabled: true
 const identity = { sessionId: "s", sessionKey: "agent:main:discord:channel:1" };
 const user = (content: string, timestamp = 1): Message => ({ role: "user", content, timestamp });
 const assistant = (content: unknown[], stopReason = "stop") =>
-  ({ role: "assistant", content, stopReason, timestamp: 2 }) as unknown as Message;
+  ({
+    role: "assistant",
+    provider: "bifrost",
+    content,
+    stopReason,
+    timestamp: 2,
+  }) as unknown as Message;
 /** The host stores the run ID with each reply and tool result. */
-const by = (runId: string, msg: Message) =>
+const by = (runId: unknown, msg: Message) =>
   Object.assign({ ...msg }, { __openclaw: { runId } }) as Message;
 const history = [user("earlier"), by("a", assistant([{ type: "text", text: "reply" }]))];
 const toolCall = assistant([{ type: "toolCall", id: "c1", name: "read", arguments: {} }]);
@@ -317,7 +323,7 @@ it("sends one copy when the host retries after a finished attempt", async () => 
 });
 it("appends notes on a new turn after an unanswered one", async () => {
   for (const hasRun of [true, false])
-    for (const tail of [[], [custom], [failed], [assistant([], "aborted")]]) {
+    for (const tail of [[], [custom], [by("r0", failed)], [by("r0", assistant([], "aborted"))]]) {
       delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
       const { engine, add, capture, settle } = setup(both, hasRun);
       add();
@@ -346,6 +352,8 @@ function firstCall(messages: Message[], extra: Partial<Assemble> = {}, hasRun = 
 const replying = (currentMessageId?: string) => ({
   runtimeContext: { messageChannel: "discord", currentMessageId },
 });
+/** Any host data that looks like a hint. None of it may move the notes. */
+const hints = [undefined, "m0", "m1", "m2"].map(replying);
 /** Prompts of the host for a run that goes on, as they are and reworded. */
 const again = [
   RETRY + "ask",
@@ -355,22 +363,18 @@ const again = [
   "Continue from the current state.",
 ];
 
-it("places notes before a current message that the host names at first sight", async () => {
-  const cases: Array<[Message, Partial<Assemble>]> = [];
-  for (const prompt of ["ask", ...again]) cases.push([stored("ask", "r1:user"), { prompt }]);
-  for (const prompt of ["ask", "[context]\n\nask", ...again.filter((p) => p.includes("ask"))])
-    cases.push([channel("ask", "m1"), { prompt, ...replying("m1") }]);
+it("places notes before a current message that carries its run at first sight", async () => {
+  const current = stored("ask", "r1:user");
   const steer = stored("steer", "s:user");
-  for (const [current, extra] of cases)
-    for (const before of [[], old, [...old, lost], [channel("old", "m0")]])
+  for (const [index, prompt] of ["ask", ...again].entries())
+    for (const before of [[], old, [...old, lost], [channel("old", "m0")], [...old, summary]])
       for (const tail of [[], [by("r1", answer)], [by("r1", toolCall), toolResult, steer]]) {
         const messages = [...before, current, ...tail];
-        const { engine, input } = firstCall(messages, extra);
+        const { engine, input } = firstCall(messages, { prompt, ...hints[index % hints.length] });
         const { messages: sent } = await engine.assemble(input);
         expect(noteAt(sent)).toBe(before.length);
         expect(count(sent)).toBe(1);
-        const { idempotencyKey: key } = current as unknown as { idempotencyKey: string };
-        expect(await toolLoop(engine, sent, input, key)).toEqual(sent);
+        expect(await toolLoop(engine, sent, input)).toEqual(sent);
         // Later attempts read the history again, whole or without the older input.
         for (const older of [before, []]) {
           const retry = await engine.assemble({ ...input, messages: [...older, current, ...tail] });
@@ -392,7 +396,9 @@ it("skips notes at first sight if the current message may be there but is not na
     [...old, user("ask")],
     // Merged channel messages have no message ID. A steer has one.
     [...old, stored("ask", "followup-collect:s:1"), channel("steer", "m2")],
-    // The host names the message that a continuation replies to, not the current one.
+    // The channel ID can name the current message or an old one that it replies to.
+    [...old, channel("ask", "m1")],
+    [...old, channel("ask", "m2")],
     [...old, channel("old", "m1"), custom],
     [channel("old", "m1"), by("a", answer), asked],
   ];
@@ -410,36 +416,116 @@ it("skips notes at first sight if the current message may be there but is not na
         }
       }
 });
+const branch = { role: "branchSummary", summary: "s", fromId: "x", timestamp: 4 };
+const branchSummary = branch as unknown as Message;
+const typed = '<openclaw_turn_context version="1">x</openclaw_turn_context>';
+const unpaired = { ...toolResult, toolCallId: "c9" } as Message;
+const { provider: _, ...unsigned } = answer as unknown as Record<string, unknown>;
+// Each of these can stand for the current message, hide it, or come after it.
+it.each<[string, Message[]]>([
+  ["a branch summary after an old reply", [...old, branchSummary]],
+  ["a compaction summary after an old reply", [...old, summary]],
+  ["a reply without a run ID after an old one", [...old, answer]],
+  ["a tool result of no known call", [...old, by("a", unpaired)]],
+  ["a reply of the current run without its message", [...old, by("r1", answer)]],
+  ["a host message without any mark", [...old, user("[SYSTEM HANDOFF]")]],
+  ["a user message that looks like an envelope", [...old, stored(typed, "random:user")]],
+  ["a reply that names no provider", [old[0], by("a", unsigned as unknown as Message)]],
+  ...[null, "", " ", 7, {}].flatMap((id): [string, Message[]][] => [
+    [`only a reply of the run ${JSON.stringify(id)}`, [old[0], by(id, answer)]],
+    [`a later reply of the run ${JSON.stringify(id)}`, [...old, by(id, answer)]],
+    [`an input before the run ${JSON.stringify(id)}`, [...old, lost, by(id, answer)]],
+  ]),
+])("does not take missing or unknown data for a new turn: %s", async (_name, messages) => {
+  for (const hint of hints) {
+    const { engine, input, add } = firstCall(messages, hint);
+    add();
+    const { messages: sent } = await engine.assemble(input);
+    expect(count(sent)).toBe(0);
+    expect(text(sent)).toContain("EVIDENCE");
+  }
+});
+it("does not take a call without a valid run ID for a new turn", async () => {
+  for (const runId of [undefined, "", " "]) {
+    const { engine, input, capture } = firstCall(old);
+    capture({ runId });
+    expect(count((await engine.assemble(input)).messages)).toBe(0);
+  }
+});
+it("does not take an unanswered reply target for the current message", async () => {
+  // After a restart, and on some channels always, the host's message ID is the one replied to.
+  for (const prompt of ["Continue. The user wrote: old question", "old question"])
+    for (const hint of hints)
+      for (const more of [[], [custom], [stored("next", "channel-user:v1:m2")]]) {
+        const messages = [...old, channel("old question", "m1"), ...more];
+        const { engine, input } = firstCall(messages, { prompt, ...hint });
+        for (const tail of [[], [by("r1", failed)]]) {
+          const result = await engine.assemble({ ...input, messages: [...messages, ...tail] });
+          expect(count(result.messages)).toBe(0);
+        }
+      }
+});
+it("follows a failover on a channel, where nothing names the current message", async () => {
+  for (const [id, before] of [
+    ["m1", []],
+    ["m1", [channel("old", "m0"), by("r0", answer)]],
+    ["4002", [channel("old", "4001"), by("r0", toolCall), by("r1", toolResult)]],
+  ] as [string, Message[]][])
+    for (const hint of hints)
+      for (const content of ["ask", typed]) {
+        const { engine, input } = firstCall(before, hint);
+        const first = await engine.assemble({ ...input, model: "muse-spark-1.3" });
+        expect(noteAt(first.messages)).toBe(before.length);
+        const current = channel(content, id);
+        const steer = channel("steer", "m9");
+        const { idempotencyKey: key } = current as unknown as { idempotencyKey: string };
+        for (const tail of [[], [by("r1", failed)], [by("r1", toolCall), toolResult, steer]]) {
+          const messages = [...before, current, ...tail];
+          const { messages: sent } = await engine.assemble({ ...input, messages });
+          expect(noteAt(sent)).toBe(before.length);
+          expect(count(sent)).toBe(1);
+          expect([holds(sent, "grok"), holds(sent, "muse")]).toEqual([true, false]);
+          expect(await toolLoop(engine, sent, input, key)).toEqual(sent);
+        }
+      }
+});
 const aborted = by("r0", assistant([], "aborted"));
 // The host adds results and notices by itself, also in the middle of a turn.
 const result = { ...answer, provider: "openclaw", model: "automation-result" } as Message;
 const notice = { ...user("notice"), synthetic: true } as Message;
-const stop = { provider: "openclaw", openclawAbort: { runId: "r0" } };
+const stop = { provider: "openclaw", openclawAbort: { aborted: true, runId: "r0" } };
 const stopped = { ...aborted, ...stop } as Message;
-it.each<[string, Message[], Partial<Assemble>?]>([
+it.each<[string, Message[]]>([
   ["any surface, first turn", []],
   ["any surface, first turn with a host note", [custom, result, notice]],
-  ["Discord, after a scheduler notice", [...old, notice], replying("m1")],
-  ["Control UI, after a background result", [...old, result, by("r9", result)]],
-  ["Discord, answered", [channel("old", "m0"), by("r0", answer)], replying("m1")],
-  ["Discord, failed without a reply", [...old, channel("old", "m0"), custom], replying("m1")],
-  ["Discord, failed on the first turn", [channel("old", "m0"), custom], replying("m1")],
-  ["Discord, after a merged message", [...old, stored("x", "followup-collect:s:1"), aborted]],
-  ["Discord, continued after a restart", [channel("old", "m1"), by("r0", answer)], replying("m1")],
-  ["LINE, answered", [channel("old", "4001"), by("r0", answer)], replying("4002")],
+  ["any surface, after compaction", [summary, ...old]],
+  ["any surface, after a merged message", [...old, stored("x", "followup-collect:s:1"), aborted]],
+  ["Discord, answered", [channel("old", "m0"), by("r0", answer)]],
+  ["Discord, after a scheduler notice", [channel("old", "m0"), by("r0", answer), notice]],
+  ["Discord, continued after a restart", [channel("old", "m1"), by("r0", answer)]],
+  ["LINE, answered", [channel("old", "4001"), by("r0", answer)]],
+  ["LINE, failed", [channel("old", "4001"), by("r0", failed)]],
   ["Control UI, answered", [stored("old", "r0:user"), by("r0", answer)]],
+  ["Control UI, after a background result", [...old, result, by("r9", result)]],
   ["Control UI, stopped in a reply", [stored("old", "r0:user"), aborted]],
   ["Control UI, stopped by the Gateway", [stored("old", "r0:user"), stopped]],
   ["Control UI, stopped in a tool", [stored("old", "r0:user"), by("r0", toolCall), toolResult]],
+  // The host completes a broken call later and signs the result with the run of that moment.
+  [
+    "a tool result that the current run filled in",
+    [...old, by("r0", toolCall), by("r1", toolResult)],
+  ],
   ["RPC, answered", [stored("old", "rpc-1:user"), by("rpc-1", answer)]],
   ["cron, answered", [stored("old", "random:user"), by("r0", answer)]],
-])("appends notes on a new turn at first sight: %s", async (_name, messages, extra) => {
-  const { engine, input } = firstCall(messages, extra);
-  const { messages: sent } = await engine.assemble(input);
-  expect(noteAt(sent)).toBe(messages.length);
-  expect(count(sent)).toBe(1);
-  // The host cuts before the message that it adds after the notes.
-  expect((await engine.assemble({ ...input, messages: sent })).messages).toEqual(sent);
+])("appends notes on a new turn at first sight: %s", async (_name, messages) => {
+  for (const hint of hints) {
+    const { engine, input } = firstCall(messages, hint);
+    const { messages: sent } = await engine.assemble(input);
+    expect(noteAt(sent)).toBe(messages.length);
+    expect(count(sent)).toBe(1);
+    // The host cuts before the message that it adds after the notes.
+    expect((await engine.assemble({ ...input, messages: sent })).messages).toEqual(sent);
+  }
 });
 it("knows a turn without any reply by the run that it saw before", async () => {
   // Such a turn leaves no run ID in the history. The Control UI has no message IDs either.
@@ -481,7 +567,7 @@ it("does not take the current message for an older one after a result of another
   const publication = by("r9", result);
   for (const [current, isNamed] of [
     [stored("ask", "r1:user"), true],
-    [channel("ask", "m1"), true],
+    [channel("ask", "m1"), false],
     [stored("ask", "random:user"), false],
   ] as const) {
     const messages = [...old, current, publication];
@@ -507,12 +593,14 @@ it("does not take a later message for a current one that compaction hid", async 
     expect(noteAt((await engine.assemble(input)).messages)).toBe(old.length);
     const hidden = await engine.assemble({ ...input, messages: [summary, ...rest] });
     expect(count(hidden.messages)).toBe(0);
-    // The host still names a current message that compaction kept.
-    for (const kept of [stored("ask", "r1:user"), channel("ask", "m1")]) {
+    // A current message that compaction kept still carries its run, but only on some surfaces.
+    for (const [kept, at] of [
+      [stored("ask", "r1:user"), 1],
+      [channel("ask", "m1"), -1],
+    ] as const) {
       const messages = [summary, kept, ...rest];
       const { messages: sent } = await engine.assemble({ ...input, messages });
-      expect(noteAt(sent)).toBe(1);
-      expect(count(sent)).toBe(1);
+      expect(noteAt(sent)).toBe(at);
     }
   }
 });

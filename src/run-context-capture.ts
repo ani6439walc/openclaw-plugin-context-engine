@@ -1,5 +1,5 @@
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { isEnvelopeMessage, isInternalTurn, userText } from "./envelope.js";
+import { isInternalTurn, isOwnEnvelope } from "./envelope.js";
 import type { TurnContextRunMetadata } from "./registry.js";
 
 type Identity = Pick<TurnContextRunMetadata, "sessionId" | "sessionKey">;
@@ -93,8 +93,6 @@ interface Turn {
   runId?: string;
   /** The run that this plugin saw before this one in the session. */
   previousRunId?: string;
-  /** The channel's ID of the current message. Only channels have one. */
-  currentId?: string;
   /** The host renders message timestamps, so notes need a fixed one to stay byte-stable. */
   startedAtMs: number;
   /** Keys of the user messages from before the current one. Undefined if that is unclear. */
@@ -108,7 +106,6 @@ interface TurnInput {
   sessionId: string;
   prompt?: string;
   messages: readonly AgentMessage[];
-  runtimeContext?: Record<string, unknown>;
 }
 /** The host's own identity for a stored user message. It splits off the current turn by it. */
 function messageKey(msg: AgentMessage): string | undefined {
@@ -116,74 +113,68 @@ function messageKey(msg: AgentMessage): string | undefined {
     ? msg.idempotencyKey || undefined
     : undefined;
 }
-/** Where a stored message came from: the run that wrote a reply, or the channel's message ID. */
-function origin(msg: AgentMessage): { runId?: unknown; messageId?: unknown } {
-  const { __openclaw: meta } = msg as {
-    __openclaw?: { runId?: unknown; transport?: { messageId?: unknown } };
-  };
-  return { runId: meta?.runId, messageId: meta?.transport?.messageId };
-}
-/**
- * The host adds results and notices by itself, also in the middle of a turn and from other runs.
- * They prove nothing. A stopped reply is different, because it comes from the run that wrote it.
- */
-function isHostNote(msg: AgentMessage): boolean {
-  const { provider, synthetic, openclawAbort } = msg as {
-    provider?: unknown;
-    synthetic?: unknown;
-    openclawAbort?: unknown;
-  };
-  if (msg.role === "custom" || isEnvelopeMessage(msg) || synthetic === true) return true;
-  return provider === "openclaw" && !openclawAbort;
-}
 const isInputOf = (runId: string | undefined, msg: AgentMessage) =>
   runId !== undefined && messageKey(msg) === runId + ":user";
-/**
- * Where the current turn starts: at the current message, or at the end if the history provably
- * lacks it. Undefined if neither is certain. Missing or unknown data never proves anything.
- *
- * The host names the current message by the run or by the channel's ID. Without a name, every
- * message before the place must be provably old. Runs of a session follow each other, so all up
- * to the last message of another run is.
- */
-function turnStart(messages: readonly AgentMessage[], turn: Turn, prompt = "") {
-  const { runId, previousRunId, currentId, earlier } = turn;
-  const start =
-    messages.findLastIndex((msg) => {
-      const owner = origin(msg).runId;
-      const isOther = owner !== undefined && owner !== runId && !isHostNote(msg);
-      return runId !== undefined && (isOther || isInputOf(previousRunId, msg));
-    }) + 1;
-  const wasThere = (msg: AgentMessage) => earlier?.has(messageKey(msg) ?? "") ?? false;
-  const named = messages.findLastIndex((msg, index) => {
-    if (isInputOf(runId, msg)) return true;
-    if (index < start || !currentId || origin(msg).messageId !== currentId) return false;
-    // After a restart, the ID can name the message that the run replies to. Compare the text.
-    const text = userText(msg).trim();
-    return earlier ? !wasThere(msg) : text !== "" && prompt.includes(text);
-  });
-  if (named >= 0) return named;
-  const isOld = (msg: AgentMessage) => {
-    const { runId: owner, messageId } = origin(msg);
-    if (isHostNote(msg) || wasThere(msg)) return true;
-    return msg.role === "user"
-      ? currentId !== undefined && messageId !== undefined && messageId !== currentId
-      : start > 0 && owner === undefined;
+/** Null, an empty string or another type names no run. */
+const validRunId = (id: unknown) => (typeof id === "string" && id.trim() ? id : undefined);
+/** The run that the host recorded when it stored the message. */
+const writerOf = (msg: AgentMessage) =>
+  validRunId((msg as { __openclaw?: { runId?: unknown } }).__openclaw?.runId);
+/** What a model answered in a run, also if someone stopped it. The host adds other replies. */
+function isModelReply(msg: AgentMessage): boolean {
+  if (msg.role !== "assistant") return false;
+  const { provider, openclawAbort } = msg as {
+    provider?: unknown;
+    openclawAbort?: { aborted?: unknown };
   };
-  const next = messages.findIndex((msg, index) => index >= start && !isOld(msg));
-  if (next < 0) return messages.length;
-  // The host splits the history at the key of the current message.
-  return earlier && messageKey(messages[next]) ? next : undefined;
+  if (openclawAbort?.aborted === true) return true;
+  return typeof provider === "string" && provider !== "" && provider !== "openclaw";
 }
-/** Where notes go. Undefined if the history does not show it. */
-export function notesIndex(messages: readonly AgentMessage[], turn: Turn): number | undefined {
-  // A turn with an unclear start stays unclear until the host names its message.
-  const isClear = turn.earlier || messages.some((msg) => isInputOf(turn.runId, msg));
-  return isClear ? turnStart(messages, turn) : undefined;
+/** Marked as something other than an input. It can appear at any time, so it proves no more. */
+function isNotice(msg: AgentMessage): boolean {
+  if (msg.role === "custom" || isOwnEnvelope(msg)) return true;
+  if (msg.role === "user") return "synthetic" in msg && msg.synthetic === true;
+  return msg.role === "assistant" && msg.provider === "openclaw";
+}
+const toolCallIds = (msg: AgentMessage) =>
+  msg.role === "assistant" && Array.isArray(msg.content)
+    ? msg.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []))
+    : [];
+/**
+ * Where the current turn starts: at the current message, or at the end if this is a new turn.
+ * Notes go there. Undefined in every case that is not listed here. Each one rests on data that the host stored
+ * with a message or on this plugin's record of the turn, never on a text or on missing data.
+ *
+ * 1. A message carries the current run in its key. It is the current one.
+ * 2. Runs of a session follow each other. All up to the last model reply of another run is
+ *    older, and so is the input of the run that this plugin saw before.
+ * 3. After that, a message is older if its key was there when the turn started, if it is a
+ *    notice, or if it is the result of an older tool call. The host can add one late.
+ * 4. If every message is older, this is a new turn. If the turn started with that record, the
+ *    first message with a new key is the current one.
+ */
+export function turnStart(messages: readonly AgentMessage[], turn: Turn): number | undefined {
+  const { runId, previousRunId, earlier } = turn;
+  const named = messages.findIndex((msg) => isInputOf(runId, msg));
+  if (named >= 0) return named;
+  const isFromOtherRun = (msg: AgentMessage) => {
+    const writer = isModelReply(msg) ? writerOf(msg) : undefined;
+    return (writer !== undefined && writer !== runId) || isInputOf(previousRunId, msg);
+  };
+  const start = runId === undefined ? 0 : messages.findLastIndex(isFromOtherRun) + 1;
+  const calls = new Set(messages.slice(0, start).flatMap(toolCallIds));
+  for (const [index, msg] of messages.entries()) {
+    if (index < start || isNotice(msg)) continue;
+    if (msg.role === "toolResult" && calls.has(msg.toolCallId)) continue;
+    const key = messageKey(msg);
+    if (!key || !earlier) return undefined;
+    if (!earlier.has(key)) return index;
+  }
+  return messages.length;
 }
 /** Keys of the user messages from before the turn, at the first call that the plugin sees. */
-function earlierKeys(messages: readonly AgentMessage[], prompt: string, turn: Turn) {
-  const start = turnStart(messages, turn, prompt);
+function earlierKeys(messages: readonly AgentMessage[], turn: Turn) {
+  const start = turnStart(messages, turn);
   if (start === undefined) return undefined;
   return new Set(messages.slice(0, start).flatMap((msg) => messageKey(msg) ?? []));
 }
@@ -234,25 +225,23 @@ export class TurnLifecycle {
    * another run starts.
    */
   turn(input: TurnInput, run: TurnContextRunMetadata | undefined): Turn | undefined {
-    const { sessionId, prompt, messages, runtimeContext } = input;
+    const { sessionId, prompt, messages } = input;
     const known = this.turns.get(sessionId);
-    const runId = run?.runId;
+    const runId = validRunId(run?.runId);
     const mayContinue =
       known && !known.settled && (!runId || !known.runId || runId === known.runId);
     if (prompt === undefined) return mayContinue ? known : undefined;
     let turn = known;
     // Without any run ID, nothing shows that a prompt belongs to the turn before it.
     if (!turn?.runId || !mayContinue) {
-      const id = runtimeContext?.currentMessageId;
       turn = {
         runId,
         previousRunId: known?.runId === runId ? undefined : known?.runId,
-        currentId: typeof id === "string" || typeof id === "number" ? String(id) : undefined,
         startedAtMs: Date.now(),
         internal: isInternalTurn(prompt),
         trigger: run?.trigger,
       };
-      turn.earlier = earlierKeys(messages, prompt, turn);
+      turn.earlier = earlierKeys(messages, turn);
     }
     this.turns.delete(sessionId);
     this.turns.set(sessionId, turn);

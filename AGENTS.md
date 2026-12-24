@@ -30,12 +30,13 @@ configuration, and the turn lifecycle.
   and adds the rest back unseen. Use the same key to place notes, and add none if the
   boundary is unclear. Call `TurnLifecycle.turn()` on every assembly, also with the
   features off, because it records the keys that were there when the turn started.
-  `turnStart()` holds the whole decision. The current message is the one that the host
-  names by run ID or channel message ID, or the first new one if all before it is
-  provably older. Only a history in which every message is provably older makes a new
-  turn. Never use the wording of a host prompt, and never take a failed match or
-  missing data for evidence: return `undefined`, and the turn goes without notes.
-  Messages that the host adds by itself prove nothing either, see `isHostNote()`.
+  `turnStart()` holds the whole decision and is a list of the cases that are proven.
+  Everything else returns `undefined`, and the turn goes without notes. Each case needs
+  data that the host stored with a message or this plugin's record of the turn. Do not
+  add one that rests on a text, on a failed match or on missing data. A run ID says who
+  wrote a message, not when: only model replies of another run mark older history, not
+  notices or tool results. Do not use `runtimeContext.currentMessageId`. It can name the
+  message that the current one replies to, and nothing passed to the engine tells which.
   Hooks and the engine can belong to different registrations, as in
   `openclaw agent --local`, so the run ID can be missing. Derive both blocks from the
   parameters of the current call and never store them in the contributor memo. Do

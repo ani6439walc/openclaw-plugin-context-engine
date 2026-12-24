@@ -26,7 +26,7 @@ function hasEnvelope(text: string): boolean {
   return start >= 0 && text.includes(CLOSE, start + OPEN.length);
 }
 
-export function userText(msg: AgentMessage): string {
+function userText(msg: AgentMessage): string {
   if (msg.role !== "user") return "";
   return typeof msg.content === "string"
     ? msg.content
@@ -38,6 +38,9 @@ export function userText(msg: AgentMessage): string {
 export function isEnvelopeMessage(msg: AgentMessage) {
   return hasEnvelope(userText(msg));
 }
+const built = new WeakSet<AgentMessage>();
+/** Built here. The text alone does not show that, because a person can type the same tags. */
+export const isOwnEnvelope = (msg: AgentMessage) => built.has(msg);
 // A field on the message, not its text: contributor output may contain the same tags. The
 // host keeps it on replayed messages and does not send it to the provider.
 const NOTES = "contextEngineNotes";
@@ -80,6 +83,7 @@ export function buildEnvelope(
     timestamp,
     ...(optOut ? { cacheCheckpoint: false } : {}),
   };
+  built.add(message);
   return { message, truncated };
 }
 
