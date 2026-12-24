@@ -19,6 +19,15 @@ configuration, and the turn lifecycle.
   concurrent contributor dispatch, run identity, the turn-only envelope, and
   durable advancement receipts. Keep envelopes out of the canonical transcript
   and persisted `modelPromptProjection`.
+- `src/model-guidance.ts` and `src/runtime-context.ts` build the two opt-in
+  blocks. `UnifiedContextEngine.assemble()` wraps contributor assembly and adds
+  them to its result, so a new early return in `assembleContributors()` needs no
+  extra handling. Derive both from the parameters of the current call and never
+  store them in the contributor memo. Do not move them to
+  `systemPromptAddition`: the host saves it in the transcript as
+  `openclaw.system-prompt`. `params.runtimeContext` also holds config, owner and
+  auth data, so read named fields only. The README lists the decision for each
+  assembly path. Update it with the code.
 - `src/compaction-engine.ts` coordinates transcript reads, candidate selection,
   Decision scoring, projection, and anchor state in the `src/compaction-*.ts`
   modules. The host handles compaction by default. Enabling
@@ -34,9 +43,12 @@ configuration, and the turn lifecycle.
 This is an original standalone plugin with no upstream plugin fork. On OpenClaw
 upgrades, check the host's ContextEngine SDK, including
 `delegateCompactionToRuntime`, transcript fencing and atomic turn advancement,
-and `api.runtime.state.openKeyedStoreV2`. The package compatibility pins and
-local verification target [OpenClaw `2026.12.18`][openclaw-context]. The host
-`src/context-engine` directory is unchanged since `v2026.12.15`.
+and `api.runtime.state.openKeyedStoreV2`. Also check whether `assemble()` now
+receives a reply target or the session's `blindPrompt` flag, and whether
+`messageChannel` and `senderId` are still in the untyped runtime context. The
+package compatibility pins and local verification target
+[OpenClaw `2026.12.18`][openclaw-context]. The host `src/context-engine`
+directory is unchanged since `v2026.12.15`.
 
 The v1 registry implementation and tests in `f164efc` share code with the
 locally developed Hindsight Memory [contributor integration][hindsight-v1]

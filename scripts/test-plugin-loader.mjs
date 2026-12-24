@@ -46,13 +46,21 @@ async function run(...args) {
 }
 
 const requests = [];
+const attempts = [];
 const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const payload = JSON.parse(Buffer.concat(chunks).toString());
   requests.push(payload.messages);
+  attempts.push({ model: payload.model, messages: payload.messages });
+  if (payload.model === "grok-4.7") {
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "model not found", code: "model_not_found" } }));
+    return;
+  }
   res.writeHead(200, { "content-type": "text/event-stream" });
-  const first = requests.length === 1;
+  // The first turn and the first failover attempt each make one tool call.
+  const first = attempts.filter((attempt) => attempt.model === payload.model).length === 1;
   const delta = first
     ? {
         role: "assistant",
@@ -130,7 +138,12 @@ try {
           baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
           apiKey: "local-fixture",
           api: "openai-completions",
-          models: [{ id: "mock", name: "Mock", contextWindow: 128000, maxTokens: 256 }],
+          models: ["mock", "grok-4.7", "muse-spark-1.3"].map((id) => ({
+            id,
+            name: id,
+            contextWindow: 128000,
+            maxTokens: 256,
+          })),
         },
       },
     },
@@ -237,6 +250,62 @@ try {
   } finally {
     db.close();
   }
+
+  // Failover must assemble again for the model that answers, and notes must stay ephemeral.
+  config.agents.defaults.model = {
+    primary: "fixture/grok-4.7",
+    fallbacks: ["fixture/muse-spark-1.3"],
+  };
+  config.plugins.entries["context-engine"].config = {
+    modelGuidance: { enabled: true, agents: ["main"] },
+    runtimeContext: { enabled: true, agents: ["main"] },
+    compaction: { enabled: true },
+  };
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  const { GUIDANCE } = await import(new URL("../dist/model-guidance.js", import.meta.url));
+  attempts.length = 0;
+  const failoverId = "2f1d7c52-6d5b-4a55-9b1c-0a2f5c7f9e11";
+  await run("agent", "--local", "--session-id", failoverId, "--message", "TURN-ONE", "--json");
+  const notesOf = ({ messages }) =>
+    messages.map((m) => JSON.stringify(m)).filter((m) => m.includes("<model_guidance>"));
+  const quoted = (text) => JSON.stringify(text).slice(1, -1);
+  const failed = attempts.filter((attempt) => attempt.model === "grok-4.7");
+  const answered = attempts.filter((attempt) => attempt.model === "muse-spark-1.3");
+  assert.ok(failed.length >= 1, "The primary model must be attempted first");
+  assert.equal(answered.length, 2, "The fallback model must run its tool loop");
+  for (const [group, own, other] of [
+    [failed, "grok", "muse"],
+    [answered, "muse", "grok"],
+  ])
+    for (const attempt of group) {
+      const notes = notesOf(attempt);
+      assert.equal(notes.length, 1, "Each request carries one set of notes");
+      assert.ok(notes[0].includes(quoted(GUIDANCE[own])));
+      assert.ok(!JSON.stringify(attempt.messages).includes(quoted(GUIDANCE[other])));
+      assert.ok(notes[0].includes(quoted(JSON.stringify({ model: attempt.model }).slice(0, -1))));
+      assert.equal(JSON.parse(notes[0]).role, "user");
+    }
+  assert.deepEqual(notesOf(answered[1]), notesOf(answered[0]), "Notes must survive a tool loop");
+  const failoverDb = new DatabaseSync(join(state, "agents/main/agent/openclaw-agent.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const stored = failoverDb
+      .prepare("SELECT event_json, event_zstd FROM transcript_events WHERE session_id = ?")
+      .all(failoverId)
+      .map((row) => row.event_json ?? zstdDecompressSync(row.event_zstd).toString());
+    assert.ok(
+      stored.some((event) => event.includes("openclaw.system-prompt")),
+      "The host must have stored its system prompt for this check to mean anything",
+    );
+    for (const event of stored) {
+      assert.doesNotMatch(event, /openclaw_turn_context|<model_guidance>|<runtime_context>/);
+      for (const text of Object.values(GUIDANCE)) assert.ok(!event.includes(quoted(text)));
+    }
+  } finally {
+    failoverDb.close();
+  }
+  console.log("Validated per-model guidance through failover, a tool loop and the transcript.");
 } finally {
   server.closeAllConnections();
   server.close();

@@ -26,16 +26,29 @@ function hasEnvelope(text: string): boolean {
   return start >= 0 && text.includes(CLOSE, start + OPEN.length);
 }
 
+function userText(msg: AgentMessage): string {
+  if (msg.role !== "user") return "";
+  return typeof msg.content === "string"
+    ? msg.content
+    : msg.content
+        .filter((b) => b.type === "text")
+        .map((b) => b.text)
+        .join("");
+}
 export function isEnvelopeMessage(msg: AgentMessage) {
-  if (msg.role !== "user") return false;
-  const text =
-    typeof msg.content === "string"
-      ? msg.content
-      : msg.content
-          .filter((b) => b.type === "text")
-          .map((b) => b.text)
-          .join("");
-  return hasEnvelope(text);
+  return hasEnvelope(userText(msg));
+}
+/** The engine's own notes travel in a separate envelope from contributor output. */
+export function isNotesMessage(msg: AgentMessage) {
+  const text = userText(msg);
+  return (
+    hasEnvelope(text) &&
+    ["<model_guidance>", "<runtime_context>"].some((tag) => text.includes(PREFIX + tag))
+  );
+}
+/** The host can prefix a timestamp, so compare the envelope rather than the whole text. */
+export function hasSameEnvelope(msg: AgentMessage, envelope: AgentMessage) {
+  return userText(msg).includes(userText(envelope));
 }
 export function stripEnvelopes(messages: AgentMessage[]) {
   return messages.filter((msg) => !isEnvelopeMessage(msg));
@@ -45,6 +58,7 @@ export function buildEnvelope(
   blocks: string[],
   maxChars: number,
   optOut: boolean,
+  timestamp = Date.now(),
 ): { message: AgentMessage; truncated: boolean } | undefined {
   let body = blocks
     .map((value) => value.trim())
@@ -62,7 +76,7 @@ export function buildEnvelope(
   const message: AgentMessage = {
     role: "user",
     content: [{ type: "text", text: PREFIX + body + SUFFIX }],
-    timestamp: Date.now(),
+    timestamp,
     ...(optOut ? { cacheCheckpoint: false } : {}),
   };
   return { message, truncated };

@@ -127,6 +127,21 @@ export class TurnLifecycle {
     if (this.envelopes.size > MAX_ENTRIES)
       this.envelopes.delete(this.envelopes.keys().next().value!);
   }
+  private readonly turnStarts = new Map<string, { turnKey: string; startedAtMs: number }>();
+  /**
+   * The host renders message timestamps into the prompt. A fixed one per turn keeps notes
+   * byte-stable through tool loops without retaining their text.
+   */
+  turnTimestamp(sessionId: string, turnKey: string): number {
+    const known = this.turnStarts.get(sessionId);
+    if (known?.turnKey === turnKey) return known.startedAtMs;
+    const startedAtMs = Date.now();
+    this.turnStarts.delete(sessionId);
+    this.turnStarts.set(sessionId, { turnKey, startedAtMs });
+    if (this.turnStarts.size > MAX_ENTRIES)
+      this.turnStarts.delete(this.turnStarts.keys().next().value!);
+    return startedAtMs;
+  }
   readonly capture = new RunContextCapture();
   private readonly active = new Map<AbortController, { sessionId: string; runId?: string }>();
   private readonly attemptedSessions = new Set<string>();
@@ -167,6 +182,7 @@ export class TurnLifecycle {
   endSession(identity: Identity & { sessionId: string }) {
     for (const [k, v] of this.envelopes)
       if (v.sessionId === identity.sessionId) this.envelopes.delete(k);
+    this.turnStarts.delete(identity.sessionId);
     this.capture.endSession(identity);
     this.registry.clearAttempts({ sessionId: identity.sessionId });
     this.attemptedSessions.delete(identity.sessionId);
@@ -175,6 +191,7 @@ export class TurnLifecycle {
   }
   dispose() {
     this.envelopes.clear();
+    this.turnStarts.clear();
     this.disposed = true;
     this.capture.clear();
     for (const controller of this.active.keys()) controller.abort();

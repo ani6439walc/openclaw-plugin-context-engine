@@ -1,6 +1,6 @@
 # Unified Context Engine
 
-An OpenClaw 2026.12.18 context engine for plugins that prepare context for a single user turn. It starts contributors together, then appends their results to the model’s working history in priority order. The canonical user message and its persisted `modelPromptProjection` stay free of the temporary context. By default OpenClaw handles compaction. Selective compaction can be enabled separately.
+An OpenClaw 2026.12.18 context engine for plugins that prepare context for a single user turn. It starts contributors together, then appends their results to the model’s working history in priority order. The canonical user message and its persisted `modelPromptProjection` stay free of the temporary context. By default OpenClaw handles compaction. Selective compaction, [per-model guidance and runtime context](#per-model-guidance-and-runtime-context) can be enabled separately.
 
 ## Enable the engine
 
@@ -32,7 +32,7 @@ Validate the merged config with `openclaw config validate`. Inspect the selected
 1. `before_model_resolve` captures available run and session identity. A failed model attempt keeps the capture for failover. Settled runs, ended sessions and plugin disposal release it, with a five-minute expiry backstop.
 2. `assemble()` reads the current prompt and prior history. It skips empty or internal prompts and suppresses registered contributors on memory flushes. A locked model can omit the capture. The engine then derives the agent from the session key and uses the factory workspace. Live activity events requiring a run ID are unavailable on those turns.
 3. Plugins register with `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. With the stack-based registry, the newest active registration for each contributor ID is at the top of its stack. Removing a registration below the top keeps the current contributor active. Only removing the top can restore the next still-registered contributor. A deadline bounds each contribution, including contributors that ignore cancellation. A failed contributor leaves the remaining results usable. The shared attempt ledger allows prompt hooks to yield after a skip, error or timeout.
-4. The engine appends a single `<openclaw_turn_context version="1">` user message to the returned history. The next turn strips any existing v1 envelope, including a timestamp-prefixed one. Downstream retention and conversation parsers must also recognize the envelope because tool loops and end-of-turn hooks can see it.
+4. The engine appends a single `<openclaw_turn_context version="1">` user message to the returned history. The next turn strips any existing v1 envelope, including a timestamp-prefixed one. Downstream retention and conversation parsers must also recognize the envelope because tool loops and end-of-turn hooks can see it. Model guidance and runtime context use a second message with the same tag, so parsers must remove every match.
 5. OpenClaw requires transcript fencing and atomic turn advancement for durable sessions. The engine reads the host-supplied history prefix and records a SHA-256 digest of each accepted advancement key with a boolean value in the host’s bounded `turn-advancement` namespace (capped at 8,192 entries with `evict-oldest` and an upper-bound 7-day default TTL; entries may be evicted earlier under the 8,192-entry cap). Migrated legacy `@retained.turn-advancement` receipts receive a fresh 7-day TTL from migration time, skip keys already present in the bounded store, drop oldest excess rows beyond available capacity without displacing newer bounded receipts, and delete only snapshotted legacy keys in chunks. On a bounded miss, `commitTurn()` continues to consult `@retained.turn-advancement` so late legacy writers cannot cause duplicate turns to report `committed`. Rolling back to a version that reads only `@retained.turn-advancement` will not see receipts written only to the bounded namespace. Prompt, history and contributor output are never written to that store.
 
 A later-loaded plugin reuses the process's existing compatible v1 registry,
@@ -57,9 +57,74 @@ avoid reusing a single-slot registry.
 | `minHeadroomTokens`    | `512`   | Skip preparation below this estimated free history budget, 0–16000 tokens. The text estimate is one token per four characters. |
 | `disabledContributors` | `[]`    | Contributor IDs to exclude from ordinary fan-out.                                                                              |
 | `ephemeralCacheOptOut` | `false` | Set to true to add `cacheCheckpoint: false`. This can reduce intra-turn cache reuse on direct Anthropic tool loops.            |
+| `modelGuidance`        | off     | Short built-in guidance for listed models. See the next section.                                                               |
+| `runtimeContext`       | off     | Host-supplied facts about the current run. See the next section.                                                               |
 | `debugPerfTiming`      | `false` | Log per-contributor outcomes and durations. Assemblies with a run ID also emit `plugin:context-engine` timing events.          |
 
 The appended user message can cause OpenClaw’s optional decision-based tool prefilter to retain the full baseline toolset. The automated two-turn check uses a local OpenAI-compatible provider fixture. It does not measure cache performance or exercise Google or Anthropic transport behavior.
+
+## Per-model guidance and runtime context
+
+Both features are off by default and take effect on the next assembly after a config change. With both off, the engine returns the same output as before.
+
+```json
+{
+  "modelGuidance": {
+    "enabled": true,
+    "agents": ["main"],
+    "profiles": { "grok-4.7": "grok", "muse-spark-1.3": "muse" }
+  },
+  "runtimeContext": { "enabled": true, "agents": ["main"] }
+}
+```
+
+`agents` limits a feature to those agent IDs. Leave it out to include every agent. An empty list is invalid, and an unknown agent never matches a list. `profiles` maps a model name to one of the built-in prompts, `grok` or `muse`, in [`src/model-guidance.ts`](src/model-guidance.ts). The example shows the default list. Setting `profiles` replaces it. Other models, including GPT, get no guidance.
+
+### Model names
+
+Write the plain model name as the key, without a provider. The engine removes one provider prefix from the model of the current attempt. The rest must match exactly, including case.
+
+| Model                                              | `grok-4.7` key                                                                                      |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `grok-4.7`, `bifrost/grok-4.7`, `xai/grok-4.7`     | Match                                                                                               |
+| `grok-4.6`, `grok-4.7-fast`                        | No match                                                                                            |
+| `a/b/grok-4.7`, such as `openrouter/x-ai/grok-4.7` | No match. OpenClaw reads the model as `b/grok-4.7`, because only the first slash ends the provider. |
+
+### Placement
+
+The engine puts both blocks in one ephemeral user message after the contributor envelope and before the user's message. They do not use `systemPromptAddition`. OpenClaw 2026.12.18 stores the complete system prompt, including that addition, in the transcript as `openclaw.system-prompt`. A system prompt that changes with the model or the turn also comes before the conversation history, so providers could no longer reuse the cached history. The cost of this placement is that a user-role message carries less authority than a system prompt. A turn that had no envelope before also gains one, so the provider reads that turn's messages again on the next turn.
+
+OpenClaw assembles again for each failover attempt and passes that attempt's model. The engine derives both blocks on every call and never caches them with contributor output, so a fallback model cannot receive the previous model's guidance.
+
+| Assembly path                                                        | Guidance   | Runtime context | Reason                                                                                    |
+| -------------------------------------------------------------------- | ---------- | --------------- | ----------------------------------------------------------------------------------------- |
+| Normal turn, no contributors, contributor failure or aborted fan-out | Yes        | Yes             | Neither block depends on contributors.                                                    |
+| Memo hit in a tool loop or retry                                     | Yes        | Yes             | Derived from the model of this call. The text and timestamp stay identical within a turn. |
+| Low headroom                                                         | If it fits | If both fit     | Their cost is reserved first. Runtime context is dropped before guidance.                 |
+| Internal turn                                                        | Yes        | No              | The reply can still reach a person, but there is no inbound message to describe.          |
+| Empty prompt, such as an image-only message                          | Yes        | Yes             | The model still answers the speaker.                                                      |
+| Memory flush                                                         | No         | No              | The model writes files for the host and nobody reads a reply.                             |
+| `enabled: false` or a disposed engine                                | No         | No              | The history passes through unchanged.                                                     |
+
+### Runtime context fields
+
+The block is one line of JSON marked as reference data. Each value must look like an identifier. Anything else is omitted.
+
+| Field        | Source for the current attempt                                                                                                                                             |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model`      | `params.model`                                                                                                                                                             |
+| `provider`   | `params.runtimeSettings.model.provider`                                                                                                                                    |
+| `channel`    | `params.runtimeContext.messageChannel`, or `messageProvider`                                                                                                               |
+| `senderId`   | `params.runtimeContext.senderId`, only for numeric IDs such as Discord's and for LINE user IDs. Names, handles, phone numbers with `+` and email addresses are never sent. |
+| Reply target | Omitted. The SDK gives a context engine no reply field for the current turn.                                                                                               |
+
+The host already shows the model most of these facts in its own prompt sections, so enable this block only if repeating them next to the message helps.
+
+### Limits
+
+- Generic CLI backends use only `systemPromptAddition` from a context engine and ignore assembled messages. They receive neither block, and no contributor envelope.
+- OpenClaw can hide the model identity from a session with `blindPrompt`, but does not tell the context engine. `runtimeContext` would reveal it, so leave the feature off for agents that run blind sessions. The guidance text names no model.
+- A locked model does not trigger `before_model_resolve`, so the engine cannot recognize a memory flush on that turn and adds both blocks.
 
 ## Selective compaction
 
@@ -84,7 +149,7 @@ pnpm exec prettier --check .
 pnpm pack --dry-run
 ```
 
-The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. It removes the fixture after the check.
+The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A third turn fails over from one model to another with both features on. It checks that each request carries only its own model's guidance and that none of it is stored. It removes the fixture after the check.
 
 ## All-or-nothing context
 
