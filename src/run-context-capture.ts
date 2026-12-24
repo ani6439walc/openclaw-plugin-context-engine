@@ -1,6 +1,6 @@
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { isEnvelopeMessage, isInternalTurn } from "./envelope.js";
-import { hashTurnPrompt, type TurnContextRunMetadata } from "./registry.js";
+import { isInternalTurn } from "./envelope.js";
+import type { TurnContextRunMetadata } from "./registry.js";
 
 type Identity = Pick<TurnContextRunMetadata, "sessionId" | "sessionKey">;
 const MAX_ENTRIES = 256;
@@ -91,45 +91,42 @@ interface EnvelopeMemo {
 }
 interface Turn {
   runId?: string;
-  promptHash: string;
-  promptLength: number;
   /** The host renders message timestamps, so notes need a fixed one to stay byte-stable. */
   startedAtMs: number;
-  /** The newest user message that was already in the history when the turn started. */
-  lastInput?: string;
+  /** Keys of the user messages that were there when the turn started, and the last of them. */
+  earlier: ReadonlySet<string>;
+  last?: string;
   internal: boolean;
+  trigger?: string;
 }
-function isInput(msg: AgentMessage): boolean {
-  return msg.role === "user" && !isEnvelopeMessage(msg);
+/** The host's own identity for a stored user message. It splits off the current turn by it. */
+function messageKey(msg: AgentMessage): string | undefined {
+  return msg.role === "user" && "idempotencyKey" in msg && typeof msg.idempotencyKey === "string"
+    ? msg.idempotencyKey || undefined
+    : undefined;
 }
-function inputId(msg: AgentMessage): string {
-  return "idempotencyKey" in msg && typeof msg.idempotencyKey === "string"
-    ? msg.idempotencyKey
-    : String(msg.timestamp);
+function firstNew(messages: readonly AgentMessage[], { earlier }: Turn): number {
+  return messages.findIndex((msg) => {
+    const key = messageKey(msg);
+    return key !== undefined && !earlier.has(key);
+  });
 }
-function isSamePrompt(prompt: string, { promptHash, promptLength }: Turn): boolean {
-  if (hashTurnPrompt(prompt) === promptHash) return true;
-  const start = prompt.length - promptLength;
-  return (
-    promptLength > 0 &&
-    prompt.slice(0, start).endsWith("\n\n") &&
-    hashTurnPrompt(prompt.slice(start)) === promptHash
-  );
+/** Where notes go: before the first message stored since the turn started, else at the end. */
+export function notesIndex(messages: readonly AgentMessage[], turn: Turn): number {
+  const current = firstNew(messages, turn);
+  return current < 0 ? messages.length : current;
 }
 /**
- * Where the current message sits if the host already stored it, as after a failover, else the
- * end. Input that was there when the turn started belongs to earlier turns, answered or not.
+ * In a tool loop the host passes only what precedes the current message and adds the rest back.
+ * If the current message was there before the turn, as in a repeated run, earlier notes follow
+ * it and come back too. The cut then also removed the last message the turn started with.
  */
-export function currentInputIndex(messages: readonly AgentMessage[], turn: Turn | undefined) {
-  if (!turn) return messages.length;
-  const { lastInput } = turn;
-  const previous =
-    lastInput === undefined
-      ? -1
-      : messages.findLastIndex((m) => isInput(m) && inputId(m) === lastInput);
-  if (lastInput !== undefined && previous < 0) return messages.length;
-  const current = messages.findIndex((m, index) => index > previous && isInput(m));
-  return current < 0 ? messages.length : current;
+export function mayHideNotes(messages: readonly AgentMessage[], turn: Turn): boolean {
+  return (
+    turn.last !== undefined &&
+    firstNew(messages, turn) < 0 &&
+    !messages.some((msg) => messageKey(msg) === turn.last)
+  );
 }
 export class TurnLifecycle {
   private readonly envelopes = new Map<string, EnvelopeMemo>();
@@ -172,38 +169,41 @@ export class TurnLifecycle {
   }
   private readonly turns = new Map<string, Turn>();
   /**
-   * Recognize the attempts and tool loops of one turn. The host passes no turn identity, and
-   * a locked model has no run ID either. A failover attempt then differs only by a line the
-   * host puts before the same prompt.
+   * Recognize the attempts and tool loops of one turn. Call this on every assembly, so that the
+   * first one of a run is known. The host passes no turn identity, and a run loses its capture
+   * after a finished attempt even if the host retries, so a turn lasts until its run settles or
+   * another run starts.
    */
   turn(
     sessionId: string,
-    runId: string | undefined,
+    run: TurnContextRunMetadata | undefined,
     prompt: string | undefined,
     messages: readonly AgentMessage[],
   ): Turn | undefined {
     const known = this.turns.get(sessionId);
-    const same =
-      known &&
-      (runId && known.runId
-        ? runId === known.runId
-        : prompt === undefined || isSamePrompt(prompt, known));
+    const runId = run?.runId;
+    const same = known && (!runId || !known.runId || runId === known.runId);
     if (prompt === undefined) return same ? known : undefined;
-    const turn = same
+    const keys = same ? [] : messages.map(messageKey).filter((key) => key !== undefined);
+    const turn: Turn = same
       ? known
       : {
-          runId,
-          promptHash: hashTurnPrompt(prompt),
-          promptLength: prompt.length,
           startedAtMs: Date.now(),
-          lastInput: messages.filter(isInput).map(inputId).at(-1),
-          internal: false,
+          earlier: new Set(keys),
+          last: keys.at(-1),
+          internal: isInternalTurn(prompt),
+          trigger: run?.trigger,
         };
-    turn.internal = isInternalTurn(prompt);
+    turn.runId ??= runId;
     this.turns.delete(sessionId);
     this.turns.set(sessionId, turn);
     if (this.turns.size > MAX_ENTRIES) this.turns.delete(this.turns.keys().next().value!);
     return turn;
+  }
+  settle(runId: string, sessionId?: string) {
+    this.endRun(runId, sessionId);
+    for (const [key, turn] of this.turns)
+      if (turn.runId ? turn.runId === runId : key === sessionId) this.turns.delete(key);
   }
   readonly capture = new RunContextCapture();
   private readonly active = new Map<AbortController, { sessionId: string; runId?: string }>();
@@ -236,8 +236,6 @@ export class TurnLifecycle {
     for (const [key, memo] of this.envelopes)
       if (memo.runId ? memo.runId === runId : memo.sessionId === sessionId)
         this.envelopes.delete(key);
-    for (const [key, turn] of this.turns)
-      if (turn.runId ? turn.runId === runId : key === sessionId) this.turns.delete(key);
     if (!runId) return;
     this.capture.endRun(runId);
     this.registry.clearAttempts({ runId });

@@ -39,7 +39,10 @@ const toolResult = {
 
 function setup(config: Record<string, unknown> = both) {
   const hooks = new Map<string, (...args: any[]) => unknown>();
-  const store = { lookup: async () => undefined, registerIfAbsent: vi.fn(async () => true) };
+  const store = {
+    lookup: vi.fn(async (): Promise<unknown> => undefined),
+    registerIfAbsent: vi.fn(async () => true),
+  };
   let live = config;
   let engine!: UnifiedContextEngine;
   plugin.register!({
@@ -56,6 +59,12 @@ function setup(config: Record<string, unknown> = both) {
       engine = factory({ workspaceDir: "/factory" });
     },
     on: (id: string, fn: () => void) => hooks.set(id, fn),
+    agent: {
+      events: {
+        registerAgentEventSubscription: (sub: { handle: () => void }) =>
+          hooks.set("lifecycle", sub.handle),
+      },
+    },
   } as unknown as OpenClawPluginApi);
   return {
     engine,
@@ -67,6 +76,17 @@ function setup(config: Record<string, unknown> = both) {
     ) => getOrCreateTurnContextRegistry().register({ id, priority: 10, prepareTurnContext: fn }),
     capture: (extra = {}) =>
       hooks.get("before_model_resolve")!({}, { ...identity, runId: "r1", ...extra }),
+    /** One attempt finished. The host can still retry within the same run. */
+    attemptEnd: (runId?: string) =>
+      hooks.get("agent_end")!({ success: true }, { ...identity, runId }),
+    /** The whole run is over. */
+    settle: (runId = "r1") =>
+      hooks.get("lifecycle")!({
+        runId,
+        sessionId: identity.sessionId,
+        stream: "lifecycle",
+        data: { phase: "end", executionSettled: true },
+      }),
     end: () => hooks.get("session_end")!(identity),
     dispose: () => hooks.get("gateway_stop")!(),
   };
@@ -201,48 +221,155 @@ const RETRY = "[Retry after the previous model attempt failed or timed out]\n\n"
 const noteAt = (messages: readonly Message[]) =>
   messages.findIndex((m) => /<model_guidance>|<runtime_context>/.test(text([m])));
 
-it.each([
-  ["with a run ID", true],
-  ["without a run ID", false],
-])("places notes before the current message on a same-turn retry %s", async (_name, hasRun) => {
-  const failed = assistant([], "error");
-  const unanswered = [...history, stored("lost", "r0:user", 3), failed];
-  for (const before of [[], history, unanswered])
+const count = (messages: readonly Message[]) =>
+  messages.filter((m) => /<model_guidance>|<runtime_context>/.test(text([m]))).length;
+/**
+ * The host's deferred tool loop. It finds the current message by its key, assembles only what
+ * precedes it, and adds the rest as it was. Without that message it assembles everything.
+ */
+async function toolLoop(engine: UnifiedContextEngine, sent: Message[], input: Assemble) {
+  const cut = sent.findLastIndex((m) => "idempotencyKey" in m && m.idempotencyKey === "r1:user");
+  const at = cut < 0 ? sent.length : cut;
+  const { messages } = await engine.assemble({ ...input, messages: sent.slice(0, at) });
+  return [...messages, ...sent.slice(at)];
+}
+const failed = assistant([], "error");
+const lost = stored("lost", "r0:user", 3);
+
+it("places notes before the current message on a same-turn retry", async () => {
+  for (const before of [[], history, [...history, lost, failed]])
     for (const tail of [[custom], [failed], [custom, toolCall, toolResult]]) {
       delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
       const { engine, capture } = setup();
-      if (hasRun) capture({ trigger: "user" });
+      capture({ trigger: "user" });
       await engine.assemble(turn("muse-spark-1.3", { messages: before }));
       const messages = [...before, stored("ask", "r1:user"), ...tail];
-      const again = { prompt: RETRY + "ask" };
-      const retry = await engine.assemble(turn("grok-4.7", { ...again, messages }));
-      const at = noteAt(retry.messages);
-      expect(at).toBe(before.length);
-      expect(retry.messages.toSpliced(at, 1)).toEqual(messages);
-      // The host's tool loop assembles only what precedes the current message, then adds the rest.
-      const looped = await engine.assemble(
-        turn("grok-4.7", { ...again, messages: retry.messages.slice(0, at + 1) }),
-      );
-      expect([...looped.messages, ...retry.messages.slice(at + 1)]).toEqual(retry.messages);
+      const input = turn("grok-4.7", { prompt: RETRY + "ask", messages });
+      const retry = await engine.assemble(input);
+      expect(noteAt(retry.messages)).toBe(before.length);
+      expect(retry.messages.toSpliced(before.length, 1)).toEqual(messages);
+      expect(await toolLoop(engine, retry.messages, input)).toEqual(retry.messages);
     }
 });
-it.each([
-  ["with a run ID", true],
-  ["without a run ID", false],
-])("appends notes on a new turn after an unanswered one %s", async (_name, hasRun) => {
-  for (const tail of [[], [custom], [assistant([], "error")], [assistant([], "aborted")]]) {
+it("sends one copy when a rewritten history lost the older input", async () => {
+  const current = stored("ask", "r1:user");
+  const steer = stored("steer", "r1:steer", 7);
+  const summary = { role: "compactionSummary", summary: "s", timestamp: 4 } as unknown as Message;
+  // Compaction, history repair or a history window can drop or rewrite what came before.
+  for (const before of [[], [summary], [user("rewritten", 9)], [stored("older", "a:user", 1)]])
+    for (const tail of [[failed], [failed, steer], [toolCall, toolResult]]) {
+      delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+      const { engine, add, capture } = setup();
+      add(async () => null);
+      capture({ trigger: "user" });
+      const older = [stored("older", "a:user", 1), failed, lost, failed];
+      await engine.assemble(turn("muse-spark-1.3", { messages: older }));
+      const messages = [...before, current, ...tail];
+      const input = turn("grok-4.7", { prompt: RETRY + "ask", messages });
+      const retry = await engine.assemble(input);
+      expect(noteAt(retry.messages)).toBe(before.length);
+      const looped = await toolLoop(engine, retry.messages, input);
+      expect(count(looped)).toBe(1);
+      expect(looped).toEqual(retry.messages);
+    }
+});
+it("sends one copy when the host retries after a finished attempt", async () => {
+  const again = "Continue from the current state.";
+  for (const hasRun of [true, false]) {
     delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
-    const { engine, add, capture } = setup();
-    add();
-    if (hasRun) capture({ runId: "r0", trigger: "user" });
-    await engine.assemble(turn("grok-4.7", { prompt: "lost" }));
+    const { engine, capture, attemptEnd } = setup();
     if (hasRun) capture({ trigger: "user" });
-    const messages = [...history, stored("lost", "r0:user", 3), ...tail];
+    await engine.assemble(turn("grok-4.7"));
+    attemptEnd(hasRun ? "r1" : undefined);
+    const messages = [...history, stored("ask", "r1:user"), assistant([])];
+    const input = turn("grok-4.7", { prompt: again, messages });
+    const retry = await engine.assemble(input);
+    expect(noteAt(retry.messages)).toBe(history.length);
+    expect(await toolLoop(engine, retry.messages, input)).toEqual(retry.messages);
+  }
+});
+it("appends notes on a new turn after an unanswered one", async () => {
+  for (const hasRun of [true, false])
+    for (const tail of [[], [custom], [failed], [assistant([], "aborted")]]) {
+      delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+      const { engine, add, capture, settle } = setup();
+      add();
+      if (hasRun) capture({ runId: "r0", trigger: "user" });
+      await engine.assemble(turn("grok-4.7", { prompt: "lost" }));
+      // A new run ID is enough. Without one, the host has to report that the run is over.
+      if (hasRun) capture({ trigger: "user" });
+      else settle("r0");
+      const messages = [...history, lost, ...tail];
+      const result = await engine.assemble(turn("grok-4.7", { messages }));
+      expect(result.messages.slice(0, messages.length)).toEqual(messages);
+      expect(result.messages).toHaveLength(messages.length + 2);
+      expect(text([result.messages.at(-2)!])).toContain("EVIDENCE");
+      expect(noteAt(result.messages)).toBe(messages.length + 1);
+    }
+});
+it("sends one copy when the current message was there before the turn", async () => {
+  const current = stored("ask", "r1:user");
+  const steer = stored("steer", "r1:steer", 7);
+  const answer = assistant([{ type: "text", text: "reply" }]);
+  // A run can take up a stored message again under the same key. After a reload, the first
+  // attempt that the plugin sees can be a retry.
+  for (const prompt of ["ask", RETRY + "ask", "Continue from the current state."])
+    for (const before of [[], history, [...history, lost, failed]])
+      for (const tail of [[], [failed], [answer], [toolCall, toolResult, steer, failed]])
+        for (const hasRun of [true, false]) {
+          delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+          const { engine, add, capture, settle } = setup();
+          add();
+          if (hasRun) capture({ trigger: "user" });
+          const messages = [...before, current, ...tail];
+          const input = turn("grok-4.7", { prompt, messages });
+          const first = await engine.assemble(input);
+          expect(noteAt(first.messages)).toBe(first.messages.length - 1);
+          // The host adds the notes back itself, so the request stays as it was.
+          const looped = await toolLoop(engine, first.messages, input);
+          expect(count(looped)).toBe(1);
+          expect(looped.filter((m) => !text([m]).includes("EVIDENCE"))).toEqual(
+            first.messages.filter((m) => !text([m]).includes("EVIDENCE")),
+          );
+          // Later attempts read the history again, whole or without the older input.
+          for (const kept of [messages, [current, ...tail]]) {
+            const again = turn("muse-spark-1.3", { prompt, messages: [...kept, failed] });
+            const retry = await engine.assemble(again);
+            expect(count(retry.messages)).toBe(1);
+            expect(count(await toolLoop(engine, retry.messages, again))).toBe(1);
+          }
+          settle();
+          const next = turn("grok-4.7", { prompt: "next", messages });
+          expect(noteAt((await engine.assemble(next)).messages)).toBe(messages.length + 1);
+        }
+});
+it("skips notes if a rewritten history holds neither the current nor the last message", async () => {
+  // This looks the same as a history that the host cut before the notes.
+  const summary = { role: "compactionSummary", summary: "s", timestamp: 4 } as unknown as Message;
+  const { engine, add } = setup();
+  add();
+  await engine.assemble(turn("grok-4.7", { messages: [stored("older", "a:user", 1), lost] }));
+  for (const messages of [[], [summary], [stored("older", "a:user", 1)]]) {
     const result = await engine.assemble(turn("grok-4.7", { messages }));
-    expect(result.messages.slice(0, messages.length)).toEqual(messages);
-    expect(result.messages).toHaveLength(messages.length + 2);
-    expect(text([result.messages.at(-2)!])).toContain("EVIDENCE");
-    expect(noteAt(result.messages)).toBe(messages.length + 1);
+    expect(count(result.messages)).toBe(0);
+    expect(text(result.messages)).toContain("EVIDENCE");
+  }
+  // The current message settles it.
+  const messages = [summary, stored("ask", "r1:user"), failed];
+  expect(noteAt((await engine.assemble(turn("grok-4.7", { messages }))).messages)).toBe(1);
+});
+it("knows where a turn started when a feature is turned on halfway", async () => {
+  for (const before of [{}, { ...both, enabled: false }]) {
+    delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+    const { engine, capture, setConfig } = setup(before);
+    capture({ trigger: "user" });
+    await engine.assemble(turn("grok-4.7"));
+    setConfig(both);
+    const messages = [...history, stored("ask", "r1:user"), failed];
+    const input = turn("grok-4.7", { prompt: RETRY + "ask", messages });
+    const retry = await engine.assemble(input);
+    expect(noteAt(retry.messages)).toBe(history.length);
+    expect(count(await toolLoop(engine, retry.messages, input))).toBe(1);
   }
 });
 it("finds the current message when an unlisted model failed first", async () => {
@@ -286,6 +413,18 @@ it("remembers an internal turn when a replay omits the prompt", async () => {
   );
   expect(holds(switched.messages, "muse")).toBe(true);
   expect(text(switched.messages)).not.toContain("<runtime_context>");
+});
+it("keeps notes in place when a replay regains its contributor envelope", async () => {
+  const { engine, add } = setup();
+  add();
+  await engine.assemble(turn("grok-4.7"));
+  // A retry with little room drops the contributor envelope but keeps the notes.
+  const tight = await engine.assemble(turn("grok-4.7", { tokenBudget: 500 }));
+  expect(text(tight.messages)).not.toContain("EVIDENCE");
+  const replay = [...tight.messages, user("ask", 2), user("steer", 4)];
+  const looped = await engine.assemble(turn("grok-4.7", { prompt: undefined, messages: replay }));
+  expect(looped.messages.slice(0, replay.length)).toEqual(replay);
+  expect(text([looped.messages.at(-1)!])).toContain("EVIDENCE");
 });
 it("never mistakes contributor output for its own notes", async () => {
   for (const tag of ["<runtime_context>", "<model_guidance>"]) {
@@ -389,10 +528,48 @@ it("reserves room for notes when contributor output fills the budget", async () 
   expect(holds(messages, "grok")).toBe(true);
   expect(estimatedTokens).toBeLessThanOrEqual(1000);
 });
+it("adds no notes if the engine is disposed while it waits", async () => {
+  for (const tokenBudget of [undefined, 10]) {
+    // Waiting for the stored compaction state, before any budget is known.
+    delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+    const waiting = setup({ ...both, compaction: { enabled: true } });
+    const state = Promise.withResolvers<unknown>();
+    waiting.store.lookup.mockReturnValue(state.promise);
+    const assembling = waiting.engine.assemble(turn("grok-4.7", { tokenBudget }));
+    waiting.dispose();
+    state.resolve(undefined);
+    expect(await assembling).toEqual({ messages: history, estimatedTokens: 3 });
+  }
+  // Waiting for a contributor, after the budget was checked.
+  delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
+  const preparing = setup();
+  preparing.add(async () => {
+    preparing.dispose();
+    return { ephemeralContext: "EVIDENCE" };
+  });
+  expect(await preparing.engine.assemble(turn("grok-4.7"))).toEqual({
+    messages: history,
+    estimatedTokens: 3,
+  });
+});
+it("adds only notes that passed the budget check when assembly fails early", async () => {
+  const { engine, capture } = setup({ ...both, compaction: { enabled: true } });
+  capture({ trigger: "user" });
+  // A state that breaks the projection ends assembly before the budget is known.
+  const broken = setup({ ...both, compaction: { enabled: true } });
+  broken.store.lookup.mockResolvedValue({ version: 1, sessionId: "s" });
+  const result = await broken.engine.assemble(turn("grok-4.7", { tokenBudget: 10 }));
+  expect(result.messages).toEqual(history);
+  expect(count((await engine.assemble(turn("grok-4.7"))).messages)).toBe(1);
+});
 it("adds nothing to memory flushes, a disabled engine or a disposed one", async () => {
   const flush = setup();
   flush.capture({ trigger: "memory" });
   expect((await flush.engine.assemble(turn("grok-4.7"))).messages).toEqual(history);
+  // The host can retry a flush after the run capture is gone.
+  flush.attemptEnd("r1");
+  const retried = turn("grok-4.7", { prompt: "Continue from the current state." });
+  expect((await flush.engine.assemble(retried)).messages).toEqual(history);
   const off = setup({ ...both, enabled: false });
   expect((await off.engine.assemble(turn("grok-4.7"))).messages).toBe(history);
   const gone = setup();

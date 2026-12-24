@@ -26,7 +26,7 @@ import {
   type TurnContextContributor,
   type TurnContextRequest,
 } from "./registry.js";
-import { currentInputIndex, TurnLifecycle } from "./run-context-capture.js";
+import { mayHideNotes, notesIndex, TurnLifecycle } from "./run-context-capture.js";
 
 type Params = Parameters<ContextEngine["assemble"]>[0];
 type Message = Params["messages"][number];
@@ -233,22 +233,32 @@ export class UnifiedContextEngine implements ContextEngine {
     const rest = kept ? { ...params, messages } : params;
     const replaying = params.prompt === undefined;
     const { notes, turn } = this.prepareNotes(rest);
-    if (!notes.length || (replaying && !kept && isMidTurn(messages.at(-1))))
-      return this.assembleContributors(rest);
-    let note: Message | undefined = notes[0];
+    const inPlace = replaying && kept !== undefined;
+    // Without a certain place, no notes are better than a second copy.
+    const placeable =
+      inPlace ||
+      (turn &&
+        !(replaying && isMidTurn(messages.at(-1))) &&
+        (kept !== undefined || !mayHideNotes(messages, turn)));
+    if (!notes.length || !placeable) return this.assembleContributors(rest);
+    // Empty until the budget check. Assembly can end before it, or while it waits.
+    const checked: { note?: Message } = {};
     // Charge contributors only for the note that fits, before they fill the rest.
     const result = await this.assembleContributors(rest, (headroom) => {
       const fitting = notes.filter((candidate) => estimateTokens([candidate]) <= headroom);
-      const same = replaying && kept && fitting.some((candidate) => hasSameText(kept, candidate));
-      note = same ? kept : fitting[0];
-      return note ? estimateTokens([note]) : 0;
+      const same = inPlace && fitting.some((candidate) => hasSameText(kept, candidate));
+      checked.note = same ? kept : fitting[0];
+      return checked.note ? estimateTokens([checked.note]) : 0;
     });
-    if (!note) return result;
+    const { note } = checked;
     // A host loop that omits the prompt replays the current turn with the notes in place.
-    const index =
-      replaying && kept
-        ? result.messages.length - (params.messages.length - 1 - placed)
-        : currentInputIndex(result.messages, turn);
+    const before = inPlace
+      ? params.messages.slice(0, placed).filter((m) => !isNotesMessage(m))
+      : [];
+    const index = inPlace
+      ? (result.messages.some(isEnvelopeMessage) ? before : stripEnvelopes(before)).length
+      : turn && notesIndex(result.messages, turn);
+    if (!note || index === undefined || this.lifecycle.disposed) return result;
     return {
       ...result,
       messages: [...result.messages.slice(0, index), note, ...result.messages.slice(index)],
@@ -262,11 +272,15 @@ export class UnifiedContextEngine implements ContextEngine {
     turn?: ReturnType<TurnLifecycle["turn"]>;
   } {
     try {
-      const config = this.getConfig();
       const { lifecycle } = this;
-      if (lifecycle.disposed || !config.enabled) return { notes: [] };
+      if (lifecycle.disposed) return { notes: [] };
       const { sessionId, sessionKey, prompt } = params;
       const run = lifecycle.capture.lookup(params);
+      // Also without a feature, because one can be turned on before the next attempt.
+      const turn = lifecycle.turn(sessionId, run, prompt, params.messages);
+      const config = this.getConfig();
+      // A memory flush writes files for the host. Nobody reads a reply.
+      if (!config.enabled || (run ?? turn)?.trigger === "memory") return { notes: [] };
       // The host names the agent even if the run capture and the session key do not.
       const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
       const agentId =
@@ -276,9 +290,7 @@ export class UnifiedContextEngine implements ContextEngine {
         (!feature.agents || (agentId !== undefined && feature.agents.includes(agentId)));
       const guided = applies(config.modelGuidance);
       const described = applies(config.runtimeContext);
-      // A memory flush writes files for the host. Nobody reads a reply.
-      if ((!guided && !described) || run?.trigger === "memory") return { notes: [] };
-      const turn = lifecycle.turn(sessionId, run?.runId, prompt, params.messages);
+      if (!guided && !described) return { notes: [] };
       const provider = providerId(params.runtimeSettings);
       const guidance = guided
         ? modelGuidance(config.modelGuidance, params.model, provider)

@@ -21,11 +21,17 @@ configuration, and the turn lifecycle.
   and persisted `modelPromptProjection`.
 - `src/model-guidance.ts` and `src/runtime-context.ts` build the two opt-in
   blocks. `UnifiedContextEngine.assemble()` wraps contributor assembly and adds
-  them to its result, so a new early return in `assembleContributors()` needs no
-  extra handling. A field on the message marks these notes. Do not recognize them
-  by their text, which a contributor can also produce. `TurnLifecycle.turn()`
-  tracks where the current turn starts, so that a retry places the notes before
-  the stored current message and a new turn does not. Derive both blocks from the
+  the notes that passed the budget check in `reserve()`. In
+  `assembleContributors()`, a return before `reserve()` therefore adds no notes,
+  and a return after it needs no extra handling. A field on the message marks these
+  notes. Do not recognize them by their text, which a contributor can also produce.
+  Each model request may carry at most one copy. The host splits off the current
+  turn by the `idempotencyKey` of its user message, passes only what precedes it,
+  and adds the rest back unseen. Use the same key to place notes, and add none if the
+  boundary is unclear. Call `TurnLifecycle.turn()` on every assembly, also with the
+  features off, because it records the keys that were there when the turn started.
+  Do not rely on the run capture for this: hooks and the engine can belong to
+  different registrations, as in `openclaw agent --local`. Derive both blocks from the
   parameters of the current call and never store them in the contributor memo. Do
   not move them to `systemPromptAddition`: the host saves it in the transcript as
   `openclaw.system-prompt`. `params.runtimeContext` also holds config, owner and

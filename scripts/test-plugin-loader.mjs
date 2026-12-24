@@ -48,6 +48,8 @@ async function run(...args) {
 const requests = [];
 const attempts = [];
 let rejectAll = false;
+// Replies for the next accepted requests: a tool call, or no content at all. Then "ack".
+const replies = ["tool"];
 const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -60,27 +62,29 @@ const server = createServer(async (req, res) => {
     return;
   }
   res.writeHead(200, { "content-type": "text/event-stream" });
-  // The first turn and the first failover attempt each make one tool call.
-  const first = attempts.filter((attempt) => attempt.model === payload.model).length === 1;
-  const delta = first
-    ? {
-        role: "assistant",
-        tool_calls: [
-          {
-            index: 0,
-            id: "call1",
-            type: "function",
-            function: {
-              name: "read",
-              arguments: JSON.stringify({ path: join(env.OPENCLAW_WORKSPACE_DIR, "fixture.txt") }),
+  const reply = replies.shift();
+  const delta =
+    reply === "tool"
+      ? {
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call1",
+              type: "function",
+              function: {
+                name: "read",
+                arguments: JSON.stringify({
+                  path: join(env.OPENCLAW_WORKSPACE_DIR, "fixture.txt"),
+                }),
+              },
             },
-          },
-        ],
-      }
-    : { role: "assistant", content: "ack" };
+          ],
+        }
+      : { role: "assistant", content: reply === "empty" ? "" : "ack" };
   for (const [part, finish_reason] of [
     [delta, null],
-    [{}, first ? "tool_calls" : "stop"],
+    [{}, reply === "tool" ? "tool_calls" : "stop"],
   ]) {
     res.write(
       "data: " +
@@ -262,52 +266,70 @@ try {
     runtimeContext: { enabled: true, agents: ["main"] },
     compaction: { enabled: true },
   };
+  // With this limit, the third user message of a direct chat pushes out the two before it.
+  config.channels = { telegram: { enabled: false, dmHistoryLimit: 1 } };
   writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
   const { GUIDANCE } = await import(new URL("../dist/model-guidance.js", import.meta.url));
-  attempts.length = 0;
-  const failoverId = "2f1d7c52-6d5b-4a55-9b1c-0a2f5c7f9e11";
+  const failoverKey = "agent:main:telegram:direct:1";
   const failoverTurn = (message) =>
-    run("agent", "--local", "--session-id", failoverId, "--message", message, "--json");
+    run("agent", "--local", "--session-key", failoverKey, "--message", message, "--json");
+  const quoted = (text) => JSON.stringify(text).slice(1, -1);
+  const occurrences = (text, part) => text.split(part).length - 1;
+  function checkNotes({ model, messages }, input) {
+    const sent = JSON.stringify(messages);
+    const [own, other] = model === "grok-4.7" ? ["grok", "muse"] : ["muse", "grok"];
+    assert.equal(occurrences(sent, "<model_guidance>"), 1, "Each request carries one set of notes");
+    assert.equal(occurrences(sent, "<runtime_context>"), 1);
+    assert.ok(sent.includes(quoted(GUIDANCE[own])));
+    assert.ok(!sent.includes(quoted(GUIDANCE[other])));
+    assert.ok(sent.includes(quoted(JSON.stringify({ model }).slice(0, -1))));
+    const holder = messages.find((m) => JSON.stringify(m).includes("<model_guidance>"));
+    assert.equal(holder.role, "user");
+    // The transport can merge adjacent user messages, so compare offsets in the request.
+    assert.ok(sent.indexOf("<model_guidance>") < sent.indexOf(input), "Notes precede new input");
+    assert.ok(!sent.includes("contextEngineNotes"));
+    return sent;
+  }
   // A turn that fails on every model leaves an unanswered message at the end of the history.
+  attempts.length = 0;
   rejectAll = true;
   await assert.rejects(failoverTurn("LOST-TURN"));
   rejectAll = false;
   assert.ok(attempts.some((attempt) => attempt.model === "muse-spark-1.3"));
+
   attempts.length = 0;
+  replies.push("tool");
   await failoverTurn("TURN-ONE");
-  const notesOf = ({ messages }) =>
-    messages.map((m) => JSON.stringify(m)).filter((m) => m.includes("<model_guidance>"));
-  const quoted = (text) => JSON.stringify(text).slice(1, -1);
-  const failed = attempts.filter((attempt) => attempt.model === "grok-4.7");
-  const answered = attempts.filter((attempt) => attempt.model === "muse-spark-1.3");
-  assert.ok(failed.length >= 1, "The primary model must be attempted first");
-  assert.equal(answered.length, 2, "The fallback model must run its tool loop");
-  for (const [group, own, other] of [
-    [failed, "grok", "muse"],
-    [answered, "muse", "grok"],
-  ])
-    for (const attempt of group) {
-      const notes = notesOf(attempt);
-      assert.equal(notes.length, 1, "Each request carries one set of notes");
-      assert.ok(notes[0].includes(quoted(GUIDANCE[own])));
-      assert.ok(!JSON.stringify(attempt.messages).includes(quoted(GUIDANCE[other])));
-      assert.ok(notes[0].includes(quoted(JSON.stringify({ model: attempt.model }).slice(0, -1))));
-      assert.equal(JSON.parse(notes[0]).role, "user");
-      // The transport can merge adjacent user messages, so compare offsets in the request.
-      const position = (text) => JSON.stringify(attempt.messages).indexOf(text);
-      assert.ok(position("LOST-TURN") >= 0, "The unanswered message must stay in the history");
-      assert.ok(position("LOST-TURN") < position("<model_guidance>"), "Notes follow old input");
-      assert.ok(position("<model_guidance>") < position("TURN-ONE"), "Notes precede new input");
-      assert.ok(!JSON.stringify(attempt.messages).includes("contextEngineNotes"));
-    }
-  assert.deepEqual(notesOf(answered[1]), notesOf(answered[0]), "Notes must survive a tool loop");
+  const by = (model) => attempts.filter((attempt) => attempt.model === model);
+  assert.ok(by("grok-4.7").length >= 1, "The primary model must be attempted first");
+  assert.equal(by("muse-spark-1.3").length, 2, "The fallback model must run its tool loop");
+  for (const attempt of attempts) {
+    const sent = checkNotes(attempt, "TURN-ONE");
+    assert.ok(sent.includes("LOST-TURN"), "The unanswered message must stay in the history");
+    assert.ok(
+      sent.indexOf("LOST-TURN") < sent.indexOf("<model_guidance>"),
+      "Notes follow old input",
+    );
+  }
+
+  // The fallback attempt loses all older input. Its empty answer makes the host retry in the
+  // same run with another prompt, and that retry runs a tool loop.
+  attempts.length = 0;
+  replies.push("empty", "tool");
+  await failoverTurn("TURN-TWO");
+  assert.equal(by("muse-spark-1.3").length, 3, "The fallback model must retry and use a tool");
+  for (const attempt of attempts) {
+    const sent = checkNotes(attempt, "TURN-TWO");
+    if (attempt.model === "muse-spark-1.3")
+      assert.doesNotMatch(sent, /LOST-TURN|TURN-ONE/, "The older input must be gone");
+  }
   const failoverDb = new DatabaseSync(join(state, "agents/main/agent/openclaw-agent.sqlite"), {
     readOnly: true,
   });
   try {
     const stored = failoverDb
-      .prepare("SELECT event_json, event_zstd FROM transcript_events WHERE session_id = ?")
-      .all(failoverId)
+      .prepare("SELECT event_json, event_zstd FROM transcript_events WHERE session_id <> ?")
+      .all(sessionId)
       .map((row) => row.event_json ?? zstdDecompressSync(row.event_zstd).toString());
     assert.ok(
       stored.some((event) => event.includes("openclaw.system-prompt")),
@@ -320,7 +342,9 @@ try {
   } finally {
     failoverDb.close();
   }
-  console.log("Validated per-model guidance through failover, a tool loop and the transcript.");
+  console.log(
+    "Validated one set of notes per request through failover, lost history, a retry and tool loops.",
+  );
 } finally {
   server.closeAllConnections();
   server.close();
