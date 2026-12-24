@@ -30,6 +30,9 @@ configuration, and the turn lifecycle.
   and adds the rest back unseen. Use the same key to place notes, and add none if the
   boundary is unclear. Call `TurnLifecycle.turn()` on every assembly, also with the
   features off, because it records the keys that were there when the turn started.
+  At first sight of a run, those keys can include the current message. `turnStart()`
+  finds it by run ID or channel message ID, or proves that no stored message can be
+  the current one. Never take an unproven start for a new turn: mark it `unclear`.
   Do not rely on the run capture for this: hooks and the engine can belong to
   different registrations, as in `openclaw agent --local`. Derive both blocks from the
   parameters of the current call and never store them in the contributor memo. Do

@@ -238,6 +238,7 @@ export class UnifiedContextEngine implements ContextEngine {
     const placeable =
       inPlace ||
       (turn &&
+        !turn.unclear &&
         !(replaying && isMidTurn(messages.at(-1))) &&
         (kept !== undefined || !mayHideNotes(messages, turn)));
     if (!notes.length || !placeable) return this.assembleContributors(rest);
@@ -274,10 +275,10 @@ export class UnifiedContextEngine implements ContextEngine {
     try {
       const { lifecycle } = this;
       if (lifecycle.disposed) return { notes: [] };
-      const { sessionId, sessionKey, prompt } = params;
+      const { sessionKey } = params;
       const run = lifecycle.capture.lookup(params);
       // Also without a feature, because one can be turned on before the next attempt.
-      const turn = lifecycle.turn(sessionId, run, prompt, params.messages);
+      const turn = lifecycle.turn(params, run);
       const config = this.getConfig();
       // A memory flush writes files for the host. Nobody reads a reply.
       if (!config.enabled || (run ?? turn)?.trigger === "memory") return { notes: [] };

@@ -290,39 +290,55 @@ try {
     assert.ok(!sent.includes("contextEngineNotes"));
     return sent;
   }
-  // A turn that fails on every model leaves an unanswered message at the end of the history.
-  attempts.length = 0;
-  rejectAll = true;
-  await assert.rejects(failoverTurn("LOST-TURN"));
-  rejectAll = false;
-  assert.ok(attempts.some((attempt) => attempt.model === "muse-spark-1.3"));
-
+  const by = (model) => attempts.filter((attempt) => attempt.model === model);
   attempts.length = 0;
   replies.push("tool");
   await failoverTurn("TURN-ONE");
-  const by = (model) => attempts.filter((attempt) => attempt.model === model);
   assert.ok(by("grok-4.7").length >= 1, "The primary model must be attempted first");
   assert.equal(by("muse-spark-1.3").length, 2, "The fallback model must run its tool loop");
+  for (const attempt of attempts) checkNotes(attempt, "TURN-ONE");
+
+  attempts.length = 0;
+  replies.push("tool");
+  await failoverTurn("TURN-TWO");
+  assert.equal(by("muse-spark-1.3").length, 2, "The fallback model must run its tool loop");
   for (const attempt of attempts) {
-    const sent = checkNotes(attempt, "TURN-ONE");
-    assert.ok(sent.includes("LOST-TURN"), "The unanswered message must stay in the history");
-    assert.ok(
-      sent.indexOf("LOST-TURN") < sent.indexOf("<model_guidance>"),
-      "Notes follow old input",
-    );
+    const sent = checkNotes(attempt, "TURN-TWO");
+    if (attempt.model === "grok-4.7")
+      assert.ok(sent.includes("TURN-ONE"), "The older message must be in the history");
+    if (sent.includes("TURN-ONE"))
+      assert.ok(sent.lastIndexOf("TURN-ONE") < sent.indexOf("<model_guidance>"));
   }
 
   // The fallback attempt loses all older input. Its empty answer makes the host retry in the
   // same run with another prompt, and that retry runs a tool loop.
   attempts.length = 0;
   replies.push("empty", "tool");
-  await failoverTurn("TURN-TWO");
+  await failoverTurn("TURN-THREE");
   assert.equal(by("muse-spark-1.3").length, 3, "The fallback model must retry and use a tool");
   for (const attempt of attempts) {
-    const sent = checkNotes(attempt, "TURN-TWO");
+    const sent = checkNotes(attempt, "TURN-THREE");
     if (attempt.model === "muse-spark-1.3")
-      assert.doesNotMatch(sent, /LOST-TURN|TURN-ONE/, "The older input must be gone");
+      assert.doesNotMatch(sent, /TURN-ONE|TURN-TWO/, "The older input must be gone");
   }
+
+  // A turn that fails on every model leaves an unanswered message. Each command loads the plugin
+  // again, and this session has no message IDs, so nothing tells whether the next turn runs that
+  // message again. It goes without notes, and the one after it has them.
+  rejectAll = true;
+  await assert.rejects(failoverTurn("LOST-TURN"));
+  rejectAll = false;
+  attempts.length = 0;
+  await failoverTurn("TURN-FOUR");
+  assert.equal(by("muse-spark-1.3").length, 1);
+  const unclear = JSON.stringify(by("grok-4.7")[0].messages);
+  assert.ok(unclear.includes("LOST-TURN"), "The unanswered message must stay in the history");
+  for (const { messages } of attempts)
+    assert.doesNotMatch(JSON.stringify(messages), /<model_guidance>|<runtime_context>/);
+  attempts.length = 0;
+  await failoverTurn("TURN-FIVE");
+  assert.equal(by("muse-spark-1.3").length, 1);
+  for (const attempt of attempts) checkNotes(attempt, "TURN-FIVE");
   const failoverDb = new DatabaseSync(join(state, "agents/main/agent/openclaw-agent.sqlite"), {
     readOnly: true,
   });
@@ -343,7 +359,7 @@ try {
     failoverDb.close();
   }
   console.log(
-    "Validated one set of notes per request through failover, lost history, a retry and tool loops.",
+    "Validated notes through failover, lost history, a retry, tool loops and an unclear start.",
   );
 } finally {
   server.closeAllConnections();

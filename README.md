@@ -96,6 +96,14 @@ The engine puts both blocks in one ephemeral user message after the contributor 
 
 The engine finds the user's message by `idempotencyKey`, the identity that the host also uses to split off the current turn. It notes which keys the history holds when a turn starts, so the first new key marks the current message. Each model request carries at most one copy of the notes. If the history cannot show where they belong, the engine adds none.
 
+The first time that the engine sees a run, the current message is usually not in the history yet. It can be there if the host takes up a stored message again, or if the plugin was loaded in the middle of the run. The host passes no field for this, so the engine checks in this order:
+
+1. **The host names the message.** Its key is `<runId>:user`, or its channel message ID equals `runtimeContext.currentMessageId` and the prompt contains its text. Notes go before it.
+2. **No stored message can be the current one.** Each message since the last answer has another channel message ID. A message without an ID also counts if the engine has seen the session before, because it would have seen the earlier attempt. This is a new turn, and notes go at the end.
+3. **Otherwise it is unclear**, and the whole turn goes without notes.
+
+Two host prompts weaken the second check. After a plugin refresh the same run continues, so an answer does not end its turn. After a failed attempt, that attempt may have ended before the engine saw it. In both cases a message without an ID stays unclear.
+
 OpenClaw assembles again for each failover attempt and passes that attempt's model. The engine derives both blocks on every call and never caches them with contributor output, so a fallback model cannot receive the previous model's guidance.
 
 | Assembly path                                                                | Guidance   | Runtime context             | Reason                                                                                                                                                                        |
@@ -106,10 +114,13 @@ OpenClaw assembles again for each failover attempt and passes that attempt's mod
 | Internal turn                                                                | Yes        | No                          | The reply can still reach a person, but there is no inbound message to describe.                                                                                              |
 | Empty prompt, such as an image-only message                                  | Yes        | Yes                         | The model still answers the speaker.                                                                                                                                          |
 | Failover or retry after the host stored the current message                  | Yes        | Yes                         | They go before that message, not at the end. The host's tool loop replays everything from it on, so notes after it would appear twice. This holds if older messages are gone. |
-| New turn after a failed or aborted one                                       | Yes        | Yes                         | They go at the end. The unanswered message belongs to the earlier turn.                                                                                                       |
+| First sight of a run whose current message is already in the history         | Yes        | Yes                         | They go before that message, which the host names by run ID or channel message ID.                                                                                            |
+| First sight of a run, and an unanswered message could be the current one     | No         | No                          | Nothing tells whether the host runs that message again. Notes at the end would then follow the current message and appear twice.                                              |
+| New turn after a failed or aborted one                                       | Yes        | Yes                         | They go at the end. The unanswered message belongs to the earlier turn, which its ID or an earlier run in the session shows.                                                  |
 | History without the current message and without the last one before the turn | No         | No                          | The host may have cut the history before the notes and will add them back. A history that was rewritten that far looks the same.                                              |
 | Replay without a prompt                                                      | Yes        | As at the start of the turn | Notes stay where they are. An internal turn stays internal. Notes that no longer apply are removed, for example after a config change.                                        |
 | Memory flush                                                                 | No         | No                          | The model writes files for the host and nobody reads a reply.                                                                                                                 |
+| Assembly that fails before the budget check in `reserve()`                   | No         | No                          | It is not known whether the notes fit.                                                                                                                                        |
 | `enabled: false`, or an engine disposed before or during assembly            | No         | No                          | Notes from an earlier call are removed first. Otherwise the features leave the history as it is.                                                                              |
 
 ### Runtime context fields
@@ -131,6 +142,7 @@ The host already shows the model most of these facts in its own prompt sections,
 - Generic CLI backends use only `systemPromptAddition` from a context engine and ignore assembled messages. They receive neither block, and no contributor envelope.
 - OpenClaw can hide the model identity from a session with `blindPrompt`, but does not tell the context engine. `runtimeContext` would reveal it, so leave the feature off for agents that run blind sessions. The guidance text names no model.
 - Notes are skipped if the host drops the last message from before the turn without returning the current one. This can happen when the host compacts the history itself and retries. The turn goes without notes until the current message is back in the history. The next turn has them again.
+- After the plugin loads, the first turn of a session goes without notes if the message before it was never answered and message IDs cannot tell the two apart. Messages from the Control UI, RPC, cron and `openclaw agent` have no ID, and neither do channel messages that the host merged. The same applies later if a message without an ID follows an unanswered channel message. Ordinary channel messages, such as Discord and LINE, have an ID and are not affected. Notes return with the first turn after an answer.
 - A locked model does not trigger `before_model_resolve`, so the engine cannot recognize a memory flush on that turn and adds both blocks.
 
 ## Selective compaction
@@ -156,7 +168,7 @@ pnpm exec prettier --check .
 pnpm pack --dry-run
 ```
 
-The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A second session enables both features and keeps a short history window. Its first turn fails on every model. The next turn fails over and calls a tool. In the last turn, the fallback attempt loses all older messages, gets an empty answer, retries in the same run and calls a tool. The check confirms that each request carries exactly one set of notes, for its own model and before the current message, and that none of it is stored. It removes the fixture after the check.
+The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A second session enables both features and keeps a short history window. Its first two turns fail over and call a tool. In the third, the fallback attempt loses all older messages, gets an empty answer, retries in the same run and calls a tool. The check confirms that each of these requests carries exactly one set of notes, for its own model and before the current message. The next turn fails on every model. The turn after it cannot tell whether that message runs again, so it must have no notes, and the last turn must have them again. None of the notes may be stored. It removes the fixture after the check.
 
 ## All-or-nothing context
 

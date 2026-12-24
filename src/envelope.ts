@@ -26,7 +26,7 @@ function hasEnvelope(text: string): boolean {
   return start >= 0 && text.includes(CLOSE, start + OPEN.length);
 }
 
-function userText(msg: AgentMessage): string {
+export function userText(msg: AgentMessage): string {
   if (msg.role !== "user") return "";
   return typeof msg.content === "string"
     ? msg.content
