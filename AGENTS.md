@@ -22,9 +22,12 @@ configuration, and the turn lifecycle.
 - `src/model-guidance.ts` and `src/runtime-context.ts` build the two opt-in
   blocks. `UnifiedContextEngine.assemble()` wraps contributor assembly and adds
   them to its result, so a new early return in `assembleContributors()` needs no
-  extra handling. Derive both from the parameters of the current call and never
-  store them in the contributor memo. Do not move them to
-  `systemPromptAddition`: the host saves it in the transcript as
+  extra handling. A field on the message marks these notes. Do not recognize them
+  by their text, which a contributor can also produce. `TurnLifecycle.turn()`
+  tracks where the current turn starts, so that a retry places the notes before
+  the stored current message and a new turn does not. Derive both blocks from the
+  parameters of the current call and never store them in the contributor memo. Do
+  not move them to `systemPromptAddition`: the host saves it in the transcript as
   `openclaw.system-prompt`. `params.runtimeContext` also holds config, owner and
   auth data, so read named fields only. The README lists the decision for each
   assembly path. Update it with the code.

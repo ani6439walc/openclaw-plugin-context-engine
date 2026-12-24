@@ -38,17 +38,18 @@ function userText(msg: AgentMessage): string {
 export function isEnvelopeMessage(msg: AgentMessage) {
   return hasEnvelope(userText(msg));
 }
+// A field on the message, not its text: contributor output may contain the same tags. The
+// host keeps it on replayed messages and does not send it to the provider.
+const NOTES = "contextEngineNotes";
+export function markNotes(msg: AgentMessage): AgentMessage {
+  return Object.assign(msg, { [NOTES]: true });
+}
 /** The engine's own notes travel in a separate envelope from contributor output. */
 export function isNotesMessage(msg: AgentMessage) {
-  const text = userText(msg);
-  return (
-    hasEnvelope(text) &&
-    ["<model_guidance>", "<runtime_context>"].some((tag) => text.includes(PREFIX + tag))
-  );
+  return NOTES in msg && msg[NOTES] === true;
 }
-/** The host can prefix a timestamp, so compare the envelope rather than the whole text. */
-export function hasSameEnvelope(msg: AgentMessage, envelope: AgentMessage) {
-  return userText(msg).includes(userText(envelope));
+export function hasSameText(msg: AgentMessage, other: AgentMessage) {
+  return userText(msg) === userText(other);
 }
 export function stripEnvelopes(messages: AgentMessage[]) {
   return messages.filter((msg) => !isEnvelopeMessage(msg));

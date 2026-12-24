@@ -78,7 +78,7 @@ Both features are off by default and take effect on the next assembly after a co
 }
 ```
 
-`agents` limits a feature to those agent IDs. Leave it out to include every agent. An empty list is invalid, and an unknown agent never matches a list. `profiles` maps a model name to one of the built-in prompts, `grok` or `muse`, in [`src/model-guidance.ts`](src/model-guidance.ts). The example shows the default list. Setting `profiles` replaces it. Other models, including GPT, get no guidance.
+`agents` limits a feature to those agent IDs. The engine uses the agent ID from the host's session target, then the run capture or the session key. Leave it out to include every agent. An empty list is invalid, and an unknown agent never matches a list. `profiles` maps a model name to one of the built-in prompts, `grok` or `muse`, in [`src/model-guidance.ts`](src/model-guidance.ts). The example shows the default list. Setting `profiles` replaces it. Other models, including GPT, get no guidance.
 
 ### Model names
 
@@ -96,15 +96,18 @@ The engine puts both blocks in one ephemeral user message after the contributor 
 
 OpenClaw assembles again for each failover attempt and passes that attempt's model. The engine derives both blocks on every call and never caches them with contributor output, so a fallback model cannot receive the previous model's guidance.
 
-| Assembly path                                                        | Guidance   | Runtime context | Reason                                                                                    |
-| -------------------------------------------------------------------- | ---------- | --------------- | ----------------------------------------------------------------------------------------- |
-| Normal turn, no contributors, contributor failure or aborted fan-out | Yes        | Yes             | Neither block depends on contributors.                                                    |
-| Memo hit in a tool loop or retry                                     | Yes        | Yes             | Derived from the model of this call. The text and timestamp stay identical within a turn. |
-| Low headroom                                                         | If it fits | If both fit     | Their cost is reserved first. Runtime context is dropped before guidance.                 |
-| Internal turn                                                        | Yes        | No              | The reply can still reach a person, but there is no inbound message to describe.          |
-| Empty prompt, such as an image-only message                          | Yes        | Yes             | The model still answers the speaker.                                                      |
-| Memory flush                                                         | No         | No              | The model writes files for the host and nobody reads a reply.                             |
-| `enabled: false` or a disposed engine                                | No         | No              | The history passes through unchanged.                                                     |
+| Assembly path                                                        | Guidance   | Runtime context             | Reason                                                                                                                                                            |
+| -------------------------------------------------------------------- | ---------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Normal turn, no contributors, contributor failure or aborted fan-out | Yes        | Yes                         | Neither block depends on contributors.                                                                                                                            |
+| Memo hit in a tool loop or retry                                     | Yes        | Yes                         | Derived from the model of this call. The text and timestamp stay identical within a turn.                                                                         |
+| Low headroom                                                         | If it fits | If both fit                 | Contributors get the room that is left after the notes that fit. Runtime context is dropped before guidance. If neither fits, contributors keep the whole budget. |
+| Internal turn                                                        | Yes        | No                          | The reply can still reach a person, but there is no inbound message to describe.                                                                                  |
+| Empty prompt, such as an image-only message                          | Yes        | Yes                         | The model still answers the speaker.                                                                                                                              |
+| Failover or retry after the host stored the current message          | Yes        | Yes                         | They go before that message, not at the end. The host's tool loop replays everything from it on, so notes after it would appear twice.                            |
+| New turn after a failed or aborted one                               | Yes        | Yes                         | They go at the end. The unanswered message belongs to the earlier turn.                                                                                           |
+| Replay without a prompt                                              | Yes        | As at the start of the turn | Notes stay where they are. An internal turn stays internal. Notes that no longer apply are removed, for example after a config change.                            |
+| Memory flush                                                         | No         | No                          | The model writes files for the host and nobody reads a reply.                                                                                                     |
+| `enabled: false` or a disposed engine                                | No         | No                          | The history passes through unchanged.                                                                                                                             |
 
 ### Runtime context fields
 
@@ -124,6 +127,7 @@ The host already shows the model most of these facts in its own prompt sections,
 
 - Generic CLI backends use only `systemPromptAddition` from a context engine and ignore assembled messages. They receive neither block, and no contributor envelope.
 - OpenClaw can hide the model identity from a session with `blindPrompt`, but does not tell the context engine. `runtimeContext` would reveal it, so leave the feature off for agents that run blind sessions. The guidance text names no model.
+- The host does not identify the current message to a context engine. The engine recognizes it as the first user message added after the turn started. If compaction or history repair removed the message before it, the notes go at the end and can appear twice in that attempt's tool loop.
 - A locked model does not trigger `before_model_resolve`, so the engine cannot recognize a memory flush on that turn and adds both blocks.
 
 ## Selective compaction
@@ -149,7 +153,7 @@ pnpm exec prettier --check .
 pnpm pack --dry-run
 ```
 
-The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A third turn fails over from one model to another with both features on. It checks that each request carries only its own model's guidance and that none of it is stored. It removes the fixture after the check.
+The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A second session enables both features. Its first turn fails on every model and its next turn fails over. The check confirms that each request carries only its own model's guidance, placed between the unanswered message and the current one, and that none of it is stored. It removes the fixture after the check.
 
 ## All-or-nothing context
 

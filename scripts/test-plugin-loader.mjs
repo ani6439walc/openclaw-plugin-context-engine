@@ -47,13 +47,14 @@ async function run(...args) {
 
 const requests = [];
 const attempts = [];
+let rejectAll = false;
 const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const payload = JSON.parse(Buffer.concat(chunks).toString());
   requests.push(payload.messages);
   attempts.push({ model: payload.model, messages: payload.messages });
-  if (payload.model === "grok-4.7") {
+  if (rejectAll || payload.model === "grok-4.7") {
     res.writeHead(404, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: "model not found", code: "model_not_found" } }));
     return;
@@ -265,7 +266,15 @@ try {
   const { GUIDANCE } = await import(new URL("../dist/model-guidance.js", import.meta.url));
   attempts.length = 0;
   const failoverId = "2f1d7c52-6d5b-4a55-9b1c-0a2f5c7f9e11";
-  await run("agent", "--local", "--session-id", failoverId, "--message", "TURN-ONE", "--json");
+  const failoverTurn = (message) =>
+    run("agent", "--local", "--session-id", failoverId, "--message", message, "--json");
+  // A turn that fails on every model leaves an unanswered message at the end of the history.
+  rejectAll = true;
+  await assert.rejects(failoverTurn("LOST-TURN"));
+  rejectAll = false;
+  assert.ok(attempts.some((attempt) => attempt.model === "muse-spark-1.3"));
+  attempts.length = 0;
+  await failoverTurn("TURN-ONE");
   const notesOf = ({ messages }) =>
     messages.map((m) => JSON.stringify(m)).filter((m) => m.includes("<model_guidance>"));
   const quoted = (text) => JSON.stringify(text).slice(1, -1);
@@ -284,6 +293,12 @@ try {
       assert.ok(!JSON.stringify(attempt.messages).includes(quoted(GUIDANCE[other])));
       assert.ok(notes[0].includes(quoted(JSON.stringify({ model: attempt.model }).slice(0, -1))));
       assert.equal(JSON.parse(notes[0]).role, "user");
+      // The transport can merge adjacent user messages, so compare offsets in the request.
+      const position = (text) => JSON.stringify(attempt.messages).indexOf(text);
+      assert.ok(position("LOST-TURN") >= 0, "The unanswered message must stay in the history");
+      assert.ok(position("LOST-TURN") < position("<model_guidance>"), "Notes follow old input");
+      assert.ok(position("<model_guidance>") < position("TURN-ONE"), "Notes precede new input");
+      assert.ok(!JSON.stringify(attempt.messages).includes("contextEngineNotes"));
     }
   assert.deepEqual(notesOf(answered[1]), notesOf(answered[0]), "Notes must survive a tool loop");
   const failoverDb = new DatabaseSync(join(state, "agents/main/agent/openclaw-agent.sqlite"), {
