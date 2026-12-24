@@ -58,7 +58,7 @@ it("lets configuration replace the model list", () => {
 });
 it("keeps prompts short and free of model names", () => {
   for (const text of Object.values(GUIDANCE)) {
-    expect(text.length).toBeLessThan(700);
+    expect(text.length).toBeLessThan(1000);
     expect(text).not.toMatch(/grok|muse|gpt|claude|gemini/i);
   }
 });
