@@ -5,31 +5,41 @@ import { createHash } from "node:crypto";
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { HarnessContextEngine as ContextEngine } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { raceAbort } from "./abort.js";
-import type { EngineConfig } from "./config.js";
+import type { AgentScope, EngineConfig } from "./config.js";
 import {
   buildEnvelope,
   estimateTokens,
   isInternalTurn,
   stripEnvelopes,
   isEnvelopeMessage,
+  isNotesMessage,
+  markNotes,
+  hasSameText,
   MIN_ENVELOPE_CHARS,
   ENVELOPE_OVERHEAD,
 } from "./envelope.js";
+import { modelGuidance } from "./model-guidance.js";
+import { runtimeContext } from "./runtime-context.js";
 import {
   hashTurnPrompt,
   type TurnContextAttemptRecord,
   type TurnContextContributor,
   type TurnContextRequest,
 } from "./registry.js";
-import { TurnLifecycle } from "./run-context-capture.js";
+import { turnStart, TurnLifecycle } from "./run-context-capture.js";
 
 type Params = Parameters<ContextEngine["assemble"]>[0];
+type Message = Params["messages"][number];
+type Run = ReturnType<TurnLifecycle["capture"]["lookup"]>;
 function providerId(settings: Params["runtimeSettings"]): string | undefined {
   if (settings?.model?.provider) return settings.model.provider;
   if (settings && "provider" in settings && typeof settings.provider === "string")
     return settings.provider;
 }
 
+function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined {
+  return run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1];
+}
 type Status = TurnContextAttemptRecord["status"];
 type Prepared = { atomic?: boolean; status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
@@ -210,7 +220,106 @@ export class UnifiedContextEngine implements ContextEngine {
     this.compact = compactor ? compactor.compact.bind(compactor) : delegateCompactionToRuntime;
   }
 
+  /**
+   * Engine notes wrap contributor assembly. Every return path of that assembly, including
+   * memo hits, passes through here, and notes are derived again from this call's model, so
+   * a path cannot drop them or replay the notes of the model that failed over.
+   */
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
+    // Replayed messages can hold earlier notes, even if no feature applies any more.
+    const placed = params.messages.findLastIndex(isNotesMessage);
+    const kept = placed < 0 ? undefined : params.messages[placed];
+    const messages = kept ? params.messages.filter((m) => !isNotesMessage(m)) : params.messages;
+    const rest = kept ? { ...params, messages } : params;
+    const replaying = params.prompt === undefined;
+    const { notes, turn } = this.prepareNotes(rest);
+    // Notes that are there already went before the current message.
+    const inPlace = kept !== undefined;
+    // Without a certain place, no notes are better than misplaced ones.
+    const placeable =
+      inPlace ||
+      (turn &&
+        !(replaying && isMidTurn(messages.at(-1))) &&
+        turnStart(messages, turn) !== undefined);
+    if (!notes.length || !placeable) return this.assembleContributors(rest);
+    // Empty until the budget check. Assembly can end before it, or while it waits.
+    const checked: { note?: Message } = {};
+    // Charge contributors only for the note that fits, before they fill the rest.
+    const result = await this.assembleContributors(rest, (headroom) => {
+      const fitting = notes.filter((candidate) => estimateTokens([candidate]) <= headroom);
+      const same = inPlace && fitting.some((candidate) => hasSameText(kept, candidate));
+      checked.note = same ? kept : fitting[0];
+      return checked.note ? estimateTokens([checked.note]) : 0;
+    });
+    const { note } = checked;
+    const before = inPlace
+      ? params.messages.slice(0, placed).filter((m) => !isNotesMessage(m))
+      : [];
+    const index = inPlace
+      ? (result.messages.some(isEnvelopeMessage) ? before : stripEnvelopes(before)).length
+      : turn && turnStart(result.messages, turn);
+    if (!note || index === undefined || this.lifecycle.disposed) return result;
+    return {
+      ...result,
+      messages: [...result.messages.slice(0, index), note, ...result.messages.slice(index)],
+      estimatedTokens: result.estimatedTokens + estimateTokens([note]),
+    };
+  }
+
+  /** Candidate notes in order of preference. None if no feature applies to this call. */
+  private prepareNotes(params: Params): {
+    notes: Message[];
+    turn?: ReturnType<TurnLifecycle["turn"]>;
+  } {
+    try {
+      const { lifecycle } = this;
+      if (lifecycle.disposed) return { notes: [] };
+      const { sessionKey } = params;
+      const run = lifecycle.capture.lookup(params);
+      // Also without a feature, because one can be turned on before the next attempt.
+      const turn = lifecycle.turn(params, run);
+      const config = this.getConfig();
+      // A memory flush writes files for the host. Nobody reads a reply.
+      if (!config.enabled || (run ?? turn)?.trigger === "memory") return { notes: [] };
+      // The host names the agent even if the run capture and the session key do not.
+      const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
+      const agentId =
+        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, sessionKey);
+      const applies = (feature: AgentScope & { enabled: boolean }) =>
+        feature.enabled &&
+        (!feature.agents || (agentId !== undefined && feature.agents.includes(agentId)));
+      const guided = applies(config.modelGuidance);
+      const described = applies(config.runtimeContext);
+      if (!guided && !described) return { notes: [] };
+      const provider = providerId(params.runtimeSettings);
+      const guidance = guided
+        ? modelGuidance(config.modelGuidance, params.model, provider)
+        : undefined;
+      // Internal turns can still answer a person, so guidance stays. They have no inbound
+      // message, so channel and sender would describe someone else's turn. A replay without
+      // a known turn counts as internal.
+      const facts =
+        described && turn && !turn.internal
+          ? runtimeContext(params.model, provider, params.runtimeContext)
+          : undefined;
+      // Guidance outranks facts the host already shows the model elsewhere.
+      const variants = guidance && facts ? [[guidance, facts], [guidance]] : [[guidance ?? facts]];
+      const notes = variants.flatMap((blocks) => {
+        const present = blocks.filter((block) => block !== undefined);
+        const { ephemeralCacheOptOut } = config;
+        const envelope = buildEnvelope(present, Infinity, ephemeralCacheOptOut, turn?.startedAtMs);
+        return envelope ? [markNotes(envelope.message)] : [];
+      });
+      return { notes, turn };
+    } catch {
+      return { notes: [] };
+    }
+  }
+
+  private async assembleContributors(
+    params: Params,
+    reserve: (headroom: number) => number = () => 0,
+  ): ReturnType<ContextEngine["assemble"]> {
     let base = { messages: params.messages, estimatedTokens: 0 };
     try {
       const config = this.getConfig();
@@ -235,7 +344,8 @@ export class UnifiedContextEngine implements ContextEngine {
         params,
       );
       base = { messages, estimatedTokens: estimateTokens(messages) };
-      const headroom = tokenBudget === undefined ? Infinity : tokenBudget - base.estimatedTokens;
+      const available = tokenBudget === undefined ? Infinity : tokenBudget - base.estimatedTokens;
+      const headroom = available - reserve(available);
       if (memo) {
         const envelope = memo.envelopeMessage;
         if (!envelope || messages.some(isEnvelopeMessage) || isMidTurn(messages.at(-1)))
@@ -283,7 +393,7 @@ export class UnifiedContextEngine implements ContextEngine {
         assemblyId,
         sessionId,
         sessionKey,
-        agentId: run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1],
+        agentId: agentIdOf(run, sessionKey),
         prompt,
         messages,
         tokenBudget,

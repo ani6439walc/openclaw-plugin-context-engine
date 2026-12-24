@@ -19,6 +19,31 @@ configuration, and the turn lifecycle.
   concurrent contributor dispatch, run identity, the turn-only envelope, and
   durable advancement receipts. Keep envelopes out of the canonical transcript
   and persisted `modelPromptProjection`.
+- `src/model-guidance.ts` and `src/runtime-context.ts` build the two opt-in
+  blocks. `UnifiedContextEngine.assemble()` wraps contributor assembly and adds
+  the notes that passed the budget check in `reserve()`. In
+  `assembleContributors()`, a return before `reserve()` therefore adds no notes,
+  and a return after it needs no extra handling. A field on the message marks these
+  notes. Do not recognize them by their text, which a contributor can also produce.
+  Each model request may carry at most one copy. The host splits off the current
+  turn by the `idempotencyKey` of its user message, passes only what precedes it,
+  and adds the rest back unseen. Use the same key to place notes, and add none if the
+  boundary is unclear. Call `TurnLifecycle.turn()` on every assembly, also with the
+  features off, because it records the keys that were there when the turn started.
+  `turnStart()` holds the whole decision and is a list of the cases that are proven.
+  Everything else returns `undefined`, and the turn goes without notes. Each case needs
+  data that the host stored with a message or this plugin's record of the turn. Do not
+  add one that rests on a text, on a failed match or on missing data. A run ID says who
+  wrote a message, not when: only model replies of another run mark older history, not
+  notices or tool results. Do not use `runtimeContext.currentMessageId`. It can name the
+  message that the current one replies to, and nothing passed to the engine tells which.
+  Hooks and the engine can belong to different registrations, as in
+  `openclaw agent --local`, so the run ID can be missing. Derive both blocks from the
+  parameters of the current call and never store them in the contributor memo. Do
+  not move them to `systemPromptAddition`: the host saves it in the transcript as
+  `openclaw.system-prompt`. `params.runtimeContext` also holds config, owner and
+  auth data, so read named fields only. The README lists the decision for each
+  assembly path. Update it with the code.
 - `src/compaction-engine.ts` coordinates transcript reads, candidate selection,
   Decision scoring, projection, and anchor state in the `src/compaction-*.ts`
   modules. The host handles compaction by default. Enabling
@@ -34,9 +59,12 @@ configuration, and the turn lifecycle.
 This is an original standalone plugin with no upstream plugin fork. On OpenClaw
 upgrades, check the host's ContextEngine SDK, including
 `delegateCompactionToRuntime`, transcript fencing and atomic turn advancement,
-and `api.runtime.state.openKeyedStoreV2`. The package compatibility pins and
-local verification target [OpenClaw `2026.12.18`][openclaw-context]. The host
-`src/context-engine` directory is unchanged since `v2026.12.15`.
+and `api.runtime.state.openKeyedStoreV2`. Also check whether `assemble()` now
+receives a reply target or the session's `blindPrompt` flag, and whether
+`messageChannel` and `senderId` are still in the untyped runtime context. The
+package compatibility pins and local verification target
+[OpenClaw `2026.12.18`][openclaw-context]. The host `src/context-engine`
+directory is unchanged since `v2026.12.15`.
 
 The v1 registry implementation and tests in `f164efc` share code with the
 locally developed Hindsight Memory [contributor integration][hindsight-v1]

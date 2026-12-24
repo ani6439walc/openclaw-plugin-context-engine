@@ -54,7 +54,7 @@ export default definePluginEntry({
           (event.data.phase === "end" || event.data.phase === "error") &&
           event.data.executionSettled === true
         )
-          lifecycle.endRun(event.runId, event.sessionId);
+          lifecycle.settle(event.runId, event.sessionId);
       },
     });
     const dispose = () => {

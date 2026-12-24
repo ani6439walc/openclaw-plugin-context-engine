@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
 
@@ -26,52 +28,87 @@ const env = {
   TMPDIR: join(sandbox, "tmp"),
   NO_COLOR: "1",
 };
+const cli = join(root, "node_modules/openclaw/openclaw.mjs");
+const LOAD_ERROR =
+  /context-engine failed during load|degraded to "legacy"|turn advancement failed/i;
 async function run(...args) {
   console.log("openclaw", ...args);
-  const result = await promisify(execFile)(
-    process.execPath,
-    [join(root, "node_modules/openclaw/openclaw.mjs"), ...args],
-    {
-      cwd: sandbox,
-      env,
-      encoding: "utf8",
-      timeout: 90_000,
-    },
-  );
-  assert.doesNotMatch(
-    result.stderr,
-    /context-engine failed during load|degraded to "legacy"|turn advancement failed/i,
-  );
+  const result = await promisify(execFile)(process.execPath, [cli, ...args], {
+    cwd: sandbox,
+    env,
+    encoding: "utf8",
+    timeout: 90_000,
+  });
+  assert.doesNotMatch(result.stderr, LOAD_ERROR);
   return result.stdout;
 }
+/** Runs of one Gateway share a plugin instance and its hooks, as they do in production. */
+async function startGateway() {
+  const { port } = config.gateway;
+  const gateway = spawn(process.execPath, [cli, "gateway", "run"], { cwd: sandbox, env });
+  let output = "";
+  for (const stream of [gateway.stdout, gateway.stderr])
+    stream.on("data", (chunk) => (output += chunk));
+  const exited = once(gateway, "exit");
+  const stop = async () => {
+    gateway.kill("SIGTERM");
+    if (!(await Promise.race([exited, sleep(15_000)]))) {
+      gateway.kill("SIGKILL");
+      await exited;
+    }
+    assert.doesNotMatch(output, LOAD_ERROR);
+  };
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline; await sleep(250)) {
+    if (gateway.exitCode !== null) break;
+    const ready = await fetch(`http://127.0.0.1:${port}/readyz`).catch(() => undefined);
+    if (ready?.ok) return stop;
+  }
+  await stop();
+  throw new Error("The Gateway did not start:\n" + output.slice(-2000));
+}
 
+let config;
+let stopGateway;
 const requests = [];
+const attempts = [];
+let rejectAll = false;
+// Replies for the next accepted requests: a tool call, or no content at all. Then "ack".
+const replies = ["tool"];
 const server = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const payload = JSON.parse(Buffer.concat(chunks).toString());
   requests.push(payload.messages);
+  attempts.push({ model: payload.model, messages: payload.messages });
+  if (rejectAll || payload.model === "grok-4.7") {
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "model not found", code: "model_not_found" } }));
+    return;
+  }
   res.writeHead(200, { "content-type": "text/event-stream" });
-  const first = requests.length === 1;
-  const delta = first
-    ? {
-        role: "assistant",
-        tool_calls: [
-          {
-            index: 0,
-            id: "call1",
-            type: "function",
-            function: {
-              name: "read",
-              arguments: JSON.stringify({ path: join(env.OPENCLAW_WORKSPACE_DIR, "fixture.txt") }),
+  const reply = replies.shift();
+  const delta =
+    reply === "tool"
+      ? {
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: "call1",
+              type: "function",
+              function: {
+                name: "read",
+                arguments: JSON.stringify({
+                  path: join(env.OPENCLAW_WORKSPACE_DIR, "fixture.txt"),
+                }),
+              },
             },
-          },
-        ],
-      }
-    : { role: "assistant", content: "ack" };
+          ],
+        }
+      : { role: "assistant", content: reply === "empty" ? "" : "ack" };
   for (const [part, finish_reason] of [
     [delta, null],
-    [{}, first ? "tool_calls" : "stop"],
+    [{}, reply === "tool" ? "tool_calls" : "stop"],
   ]) {
     res.write(
       "data: " +
@@ -116,7 +153,7 @@ try {
   );
   cpSync(join(root, "scripts/fixture.mjs"), join(fixture, "index.js"));
   cpSync(join(root, "dist/registry.js"), join(fixture, "registry.js"));
-  const config = {
+  config = {
     agents: {
       defaults: {
         workspace: env.OPENCLAW_WORKSPACE_DIR,
@@ -130,7 +167,12 @@ try {
           baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
           apiKey: "local-fixture",
           api: "openai-completions",
-          models: [{ id: "mock", name: "Mock", contextWindow: 128000, maxTokens: 256 }],
+          models: ["mock", "grok-4.7", "muse-spark-1.3"].map((id) => ({
+            id,
+            name: id,
+            contextWindow: 128000,
+            maxTokens: 256,
+          })),
         },
       },
     },
@@ -237,7 +279,121 @@ try {
   } finally {
     db.close();
   }
+
+  // Failover must assemble again for the model that answers, and notes must stay ephemeral.
+  config.agents.defaults.model = {
+    primary: "fixture/grok-4.7",
+    fallbacks: ["fixture/muse-spark-1.3"],
+  };
+  config.plugins.entries["context-engine"].config = {
+    modelGuidance: { enabled: true, agents: ["main"] },
+    runtimeContext: { enabled: true, agents: ["main"] },
+    compaction: { enabled: true },
+  };
+  // With this limit, the third user message of a direct chat pushes out the two before it.
+  config.channels = { telegram: { enabled: false, dmHistoryLimit: 1 } };
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  await promisify(probe.close.bind(probe))();
+  const auth = { mode: "token", token: "local-fixture" };
+  config.gateway = { mode: "local", bind: "loopback", port, auth };
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  stopGateway = await startGateway();
+  const { GUIDANCE } = await import(new URL("../dist/model-guidance.js", import.meta.url));
+  const failoverKey = "agent:main:telegram:direct:1";
+  const failoverTurn = (message) =>
+    run("agent", "--session-key", failoverKey, "--message", message, "--json");
+  const quoted = (text) => JSON.stringify(text).slice(1, -1);
+  const occurrences = (text, part) => text.split(part).length - 1;
+  function checkNotes({ model, messages }, input) {
+    const sent = JSON.stringify(messages);
+    const [own, other] = model === "grok-4.7" ? ["grok", "muse"] : ["muse", "grok"];
+    assert.equal(occurrences(sent, "<model_guidance>"), 1, "Each request carries one set of notes");
+    assert.equal(occurrences(sent, "<runtime_context>"), 1);
+    assert.ok(sent.includes(quoted(GUIDANCE[own])));
+    assert.ok(!sent.includes(quoted(GUIDANCE[other])));
+    assert.ok(sent.includes(quoted(JSON.stringify({ model }).slice(0, -1))));
+    const holder = messages.find((m) => JSON.stringify(m).includes("<model_guidance>"));
+    assert.equal(holder.role, "user");
+    // The transport can merge adjacent user messages, so compare offsets in the request.
+    assert.ok(sent.indexOf("<model_guidance>") < sent.indexOf(input), "Notes precede new input");
+    assert.ok(!sent.includes("contextEngineNotes"));
+    return sent;
+  }
+  const by = (model) => attempts.filter((attempt) => attempt.model === model);
+  attempts.length = 0;
+  replies.push("tool");
+  await failoverTurn("TURN-ONE");
+  assert.ok(by("grok-4.7").length >= 1, "The primary model must be attempted first");
+  assert.equal(by("muse-spark-1.3").length, 2, "The fallback model must run its tool loop");
+  for (const attempt of attempts) checkNotes(attempt, "TURN-ONE");
+
+  attempts.length = 0;
+  replies.push("tool");
+  await failoverTurn("TURN-TWO");
+  assert.equal(by("muse-spark-1.3").length, 2, "The fallback model must run its tool loop");
+  for (const attempt of attempts) {
+    const sent = checkNotes(attempt, "TURN-TWO");
+    if (attempt.model === "grok-4.7")
+      assert.ok(sent.includes("TURN-ONE"), "The older message must be in the history");
+    if (sent.includes("TURN-ONE"))
+      assert.ok(sent.lastIndexOf("TURN-ONE") < sent.indexOf("<model_guidance>"));
+  }
+
+  // The fallback attempt loses all older input. Its empty answer makes the host retry in the
+  // same run with another prompt, and that retry runs a tool loop.
+  attempts.length = 0;
+  replies.push("empty", "tool");
+  await failoverTurn("TURN-THREE");
+  assert.equal(by("muse-spark-1.3").length, 3, "The fallback model must retry and use a tool");
+  for (const attempt of attempts) {
+    const sent = checkNotes(attempt, "TURN-THREE");
+    if (attempt.model === "muse-spark-1.3")
+      assert.doesNotMatch(sent, /TURN-ONE|TURN-TWO/, "The older input must be gone");
+  }
+
+  // A turn that fails on every model leaves an unanswered message without any run ID. The next
+  // turn is still known to be new, because the plugin saw that run.
+  rejectAll = true;
+  await assert.rejects(failoverTurn("LOST-TURN"));
+  rejectAll = false;
+  attempts.length = 0;
+  await failoverTurn("TURN-FOUR");
+  assert.equal(by("muse-spark-1.3").length, 1);
+  for (const attempt of attempts) {
+    const sent = checkNotes(attempt, "TURN-FOUR");
+    if (attempt.model === "grok-4.7")
+      assert.ok(sent.includes("LOST-TURN"), "The unanswered message must stay in the history");
+    if (sent.includes("LOST-TURN"))
+      assert.ok(sent.lastIndexOf("LOST-TURN") < sent.indexOf("<model_guidance>"));
+  }
+  await stopGateway();
+  stopGateway = undefined;
+  const failoverDb = new DatabaseSync(join(state, "agents/main/agent/openclaw-agent.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const stored = failoverDb
+      .prepare("SELECT event_json, event_zstd FROM transcript_events WHERE session_id <> ?")
+      .all(sessionId)
+      .map((row) => row.event_json ?? zstdDecompressSync(row.event_zstd).toString());
+    assert.ok(
+      stored.some((event) => event.includes("openclaw.system-prompt")),
+      "The host must have stored its system prompt for this check to mean anything",
+    );
+    for (const event of stored) {
+      assert.doesNotMatch(event, /openclaw_turn_context|<model_guidance>|<runtime_context>/);
+      for (const text of Object.values(GUIDANCE)) assert.ok(!event.includes(quoted(text)));
+    }
+  } finally {
+    failoverDb.close();
+  }
+  console.log(
+    "Validated notes in a Gateway through failover, lost history, a retry, tool loops and a failed turn.",
+  );
 } finally {
+  await stopGateway?.().catch(console.error);
   server.closeAllConnections();
   server.close();
   rmSync(sandbox, { recursive: true, force: true });

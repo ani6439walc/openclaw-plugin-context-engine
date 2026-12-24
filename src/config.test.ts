@@ -23,6 +23,11 @@ it("applies the manifest defaults without sharing mutable values", () => {
       activitySummaryMaxChars: 2000,
       fallbackToRuntime: true,
     },
+    modelGuidance: {
+      enabled: false,
+      profiles: { "grok-4.7": "grok", "muse-spark-1.3": "muse" },
+    },
+    runtimeContext: { enabled: false },
     enabled: true,
     contributorTimeoutMs: 23000,
     totalTimeoutMs: 25000,
@@ -57,6 +62,15 @@ it.each([
   { minHeadroomTokens: 16001 },
   { disabledContributors: [""] },
   { disabledContributors: [4] },
+  { modelGuidance: { enabled: "yes" } },
+  { modelGuidance: { agents: [] } },
+  { modelGuidance: { agents: ["Main"] } },
+  { modelGuidance: { profiles: { "bifrost/grok-4.7": "grok" } } },
+  { modelGuidance: { profiles: { "grok 4.7": "grok" } } },
+  { modelGuidance: { profiles: { "grok-4.7": "claude" } } },
+  { modelGuidance: { prompt: "text" } },
+  { runtimeContext: { agents: [] } },
+  { runtimeContext: { fields: ["senderName"] } },
 ])("rejects invalid configuration %j", (input) => {
   expect(() => parseConfig(input)).toThrow();
   expect(configSchema.safeParse!(input).success).toBe(false);
@@ -77,7 +91,7 @@ it("accepts boundary values and valid individual timeout overrides", () => {
       enabled: false,
       debugPerfTiming: true,
     };
-    expect(parseConfig(input)).toEqual({ ...input, compaction: parseConfig().compaction });
+    expect(parseConfig(input)).toEqual({ ...parseConfig(), ...input });
   }
 });
 

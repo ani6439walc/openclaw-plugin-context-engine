@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { buildJsonPluginConfigSchema, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import type { ModelGuidanceConfig } from "./model-guidance.js";
+import type { RuntimeContextConfig } from "./runtime-context.js";
 
 const manifest = JSON.parse(
   readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
@@ -25,8 +27,15 @@ export interface CompactionConfig {
   fallbackToRuntime: boolean;
 }
 
+export interface AgentScope {
+  /** Omitted means every agent. */
+  agents?: string[];
+}
+
 export interface EngineConfig {
   compaction: CompactionConfig;
+  modelGuidance: ModelGuidanceConfig;
+  runtimeContext: RuntimeContextConfig;
   enabled: boolean;
   contributorTimeoutMs: number;
   totalTimeoutMs: number;
@@ -39,7 +48,7 @@ export interface EngineConfig {
 }
 
 const schema = buildJsonPluginConfigSchema(manifest.configSchema, {
-  cacheKey: "context-engine:compaction-v1",
+  cacheKey: "context-engine:turn-notes-v1",
 });
 
 export function parseConfig(input: unknown = {}): EngineConfig {

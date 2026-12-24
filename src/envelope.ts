@@ -26,16 +26,33 @@ function hasEnvelope(text: string): boolean {
   return start >= 0 && text.includes(CLOSE, start + OPEN.length);
 }
 
+function userText(msg: AgentMessage): string {
+  if (msg.role !== "user") return "";
+  return typeof msg.content === "string"
+    ? msg.content
+    : msg.content
+        .filter((b) => b.type === "text")
+        .map((b) => b.text)
+        .join("");
+}
 export function isEnvelopeMessage(msg: AgentMessage) {
-  if (msg.role !== "user") return false;
-  const text =
-    typeof msg.content === "string"
-      ? msg.content
-      : msg.content
-          .filter((b) => b.type === "text")
-          .map((b) => b.text)
-          .join("");
-  return hasEnvelope(text);
+  return hasEnvelope(userText(msg));
+}
+const built = new WeakSet<AgentMessage>();
+/** Built here. The text alone does not show that, because a person can type the same tags. */
+export const isOwnEnvelope = (msg: AgentMessage) => built.has(msg);
+// A field on the message, not its text: contributor output may contain the same tags. The
+// host keeps it on replayed messages and does not send it to the provider.
+const NOTES = "contextEngineNotes";
+export function markNotes(msg: AgentMessage): AgentMessage {
+  return Object.assign(msg, { [NOTES]: true });
+}
+/** The engine's own notes travel in a separate envelope from contributor output. */
+export function isNotesMessage(msg: AgentMessage) {
+  return NOTES in msg && msg[NOTES] === true;
+}
+export function hasSameText(msg: AgentMessage, other: AgentMessage) {
+  return userText(msg) === userText(other);
 }
 export function stripEnvelopes(messages: AgentMessage[]) {
   return messages.filter((msg) => !isEnvelopeMessage(msg));
@@ -45,6 +62,7 @@ export function buildEnvelope(
   blocks: string[],
   maxChars: number,
   optOut: boolean,
+  timestamp = Date.now(),
 ): { message: AgentMessage; truncated: boolean } | undefined {
   let body = blocks
     .map((value) => value.trim())
@@ -62,9 +80,10 @@ export function buildEnvelope(
   const message: AgentMessage = {
     role: "user",
     content: [{ type: "text", text: PREFIX + body + SUFFIX }],
-    timestamp: Date.now(),
+    timestamp,
     ...(optOut ? { cacheCheckpoint: false } : {}),
   };
+  built.add(message);
   return { message, truncated };
 }
 
