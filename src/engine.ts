@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { HarnessContextEngine as ContextEngine } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { raceAbort } from "./abort.js";
-import type { AgentScope, EngineConfig } from "./config.js";
+import type { EngineConfig } from "./config.js";
 import {
   buildEnvelope,
   estimateTokens,
@@ -19,7 +19,6 @@ import {
   ENVELOPE_OVERHEAD,
 } from "./envelope.js";
 import { modelGuidance } from "./model-guidance.js";
-import { runtimeContext } from "./runtime-context.js";
 import {
   hashTurnPrompt,
   type TurnContextAttemptRecord,
@@ -226,13 +225,13 @@ export class UnifiedContextEngine implements ContextEngine {
    * a path cannot drop them or replay the notes of the model that failed over.
    */
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
-    // Replayed messages can hold earlier notes, even if no feature applies any more.
+    // Replayed messages can hold earlier notes, even if guidance does not apply any more.
     const placed = params.messages.findLastIndex(isNotesMessage);
     const kept = placed < 0 ? undefined : params.messages[placed];
     const messages = kept ? params.messages.filter((m) => !isNotesMessage(m)) : params.messages;
     const rest = kept ? { ...params, messages } : params;
     const replaying = params.prompt === undefined;
-    const { notes, turn } = this.prepareNotes(rest);
+    const { note: candidate, turn } = this.prepareNote(rest);
     // Notes that are there already went before the current message.
     const inPlace = kept !== undefined;
     // Without a certain place, no notes are better than misplaced ones.
@@ -241,15 +240,15 @@ export class UnifiedContextEngine implements ContextEngine {
       (turn &&
         !(replaying && isMidTurn(messages.at(-1))) &&
         turnStart(messages, turn) !== undefined);
-    if (!notes.length || !placeable) return this.assembleContributors(rest);
+    if (!candidate || !placeable) return this.assembleContributors(rest);
     // Empty until the budget check. Assembly can end before it, or while it waits.
     const checked: { note?: Message } = {};
-    // Charge contributors only for the note that fits, before they fill the rest.
+    // Charge contributors only for a note that fits, before they fill the rest.
     const result = await this.assembleContributors(rest, (headroom) => {
-      const fitting = notes.filter((candidate) => estimateTokens([candidate]) <= headroom);
-      const same = inPlace && fitting.some((candidate) => hasSameText(kept, candidate));
-      checked.note = same ? kept : fitting[0];
-      return checked.note ? estimateTokens([checked.note]) : 0;
+      const cost = estimateTokens([candidate]);
+      if (cost > headroom) return 0;
+      checked.note = inPlace && hasSameText(kept, candidate) ? kept : candidate;
+      return cost;
     });
     const { note } = checked;
     const before = inPlace
@@ -266,53 +265,34 @@ export class UnifiedContextEngine implements ContextEngine {
     };
   }
 
-  /** Candidate notes in order of preference. None if no feature applies to this call. */
-  private prepareNotes(params: Params): {
-    notes: Message[];
+  /** The guidance for this call as a message. None if it does not apply. */
+  private prepareNote(params: Params): {
+    note?: Message;
     turn?: ReturnType<TurnLifecycle["turn"]>;
   } {
     try {
       const { lifecycle } = this;
-      if (lifecycle.disposed) return { notes: [] };
-      const { sessionKey } = params;
+      if (lifecycle.disposed) return {};
       const run = lifecycle.capture.lookup(params);
-      // Also without a feature, because one can be turned on before the next attempt.
+      // Also without guidance, because it can be turned on before the next attempt.
       const turn = lifecycle.turn(params, run);
       const config = this.getConfig();
+      const { enabled, agents } = config.modelGuidance;
       // A memory flush writes files for the host. Nobody reads a reply.
-      if (!config.enabled || (run ?? turn)?.trigger === "memory") return { notes: [] };
+      if (!config.enabled || !enabled || (run ?? turn)?.trigger === "memory") return {};
       // The host names the agent even if the run capture and the session key do not.
       const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
       const agentId =
-        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, sessionKey);
-      const applies = (feature: AgentScope & { enabled: boolean }) =>
-        feature.enabled &&
-        (!feature.agents || (agentId !== undefined && feature.agents.includes(agentId)));
-      const guided = applies(config.modelGuidance);
-      const described = applies(config.runtimeContext);
-      if (!guided && !described) return { notes: [] };
+        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, params.sessionKey);
+      if (agents && (agentId === undefined || !agents.includes(agentId))) return {};
       const provider = providerId(params.runtimeSettings);
-      const guidance = guided
-        ? modelGuidance(config.modelGuidance, params.model, provider)
-        : undefined;
-      // Internal turns can still answer a person, so guidance stays. They have no inbound
-      // message, so channel and sender would describe someone else's turn. A replay without
-      // a known turn counts as internal.
-      const facts =
-        described && turn && !turn.internal
-          ? runtimeContext(params.model, provider, params.runtimeContext)
-          : undefined;
-      // Guidance outranks facts the host already shows the model elsewhere.
-      const variants = guidance && facts ? [[guidance, facts], [guidance]] : [[guidance ?? facts]];
-      const notes = variants.flatMap((blocks) => {
-        const present = blocks.filter((block) => block !== undefined);
-        const { ephemeralCacheOptOut } = config;
-        const envelope = buildEnvelope(present, Infinity, ephemeralCacheOptOut, turn?.startedAtMs);
-        return envelope ? [markNotes(envelope.message)] : [];
-      });
-      return { notes, turn };
+      const guidance = modelGuidance(config.modelGuidance, params.model, provider);
+      if (!guidance) return {};
+      const { ephemeralCacheOptOut } = config;
+      const envelope = buildEnvelope([guidance], Infinity, ephemeralCacheOptOut, turn?.startedAtMs);
+      return envelope ? { note: markNotes(envelope.message), turn } : {};
     } catch {
-      return { notes: [] };
+      return {};
     }
   }
 

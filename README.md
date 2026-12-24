@@ -1,6 +1,6 @@
 # Unified Context Engine
 
-An OpenClaw 2026.12.18 context engine for plugins that prepare context for a single user turn. It starts contributors together, then appends their results to the model’s working history in priority order. The canonical user message and its persisted `modelPromptProjection` stay free of the temporary context. By default OpenClaw handles compaction. Selective compaction, [per-model guidance and runtime context](#per-model-guidance-and-runtime-context) can be enabled separately.
+An OpenClaw 2026.12.18 context engine for plugins that prepare context for a single user turn. It starts contributors together, then appends their results to the model’s working history in priority order. The canonical user message and its persisted `modelPromptProjection` stay free of the temporary context. By default OpenClaw handles compaction. Selective compaction and [per-model guidance](#per-model-guidance) can be enabled separately.
 
 ## Enable the engine
 
@@ -32,7 +32,7 @@ Validate the merged config with `openclaw config validate`. Inspect the selected
 1. `before_model_resolve` captures available run and session identity. A failed model attempt keeps the capture for failover. Settled runs, ended sessions and plugin disposal release it, with a five-minute expiry backstop.
 2. `assemble()` reads the current prompt and prior history. It skips empty or internal prompts and suppresses registered contributors on memory flushes. A locked model can omit the capture. The engine then derives the agent from the session key and uses the factory workspace. Live activity events requiring a run ID are unavailable on those turns.
 3. Plugins register with `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. With the stack-based registry, the newest active registration for each contributor ID is at the top of its stack. Removing a registration below the top keeps the current contributor active. Only removing the top can restore the next still-registered contributor. A deadline bounds each contribution, including contributors that ignore cancellation. A failed contributor leaves the remaining results usable. The shared attempt ledger allows prompt hooks to yield after a skip, error or timeout.
-4. The engine appends a single `<openclaw_turn_context version="1">` user message to the returned history. The next turn strips any existing v1 envelope, including a timestamp-prefixed one. Downstream retention and conversation parsers must also recognize the envelope because tool loops and end-of-turn hooks can see it. Model guidance and runtime context use a second message with the same tag, so parsers must remove every match.
+4. The engine appends a single `<openclaw_turn_context version="1">` user message to the returned history. The next turn strips any existing v1 envelope, including a timestamp-prefixed one. Downstream retention and conversation parsers must also recognize the envelope because tool loops and end-of-turn hooks can see it. Model guidance uses a second message with the same tag, so parsers must remove every match.
 5. OpenClaw requires transcript fencing and atomic turn advancement for durable sessions. The engine reads the host-supplied history prefix and records a SHA-256 digest of each accepted advancement key with a boolean value in the host’s bounded `turn-advancement` namespace (capped at 8,192 entries with `evict-oldest` and an upper-bound 7-day default TTL; entries may be evicted earlier under the 8,192-entry cap). Migrated legacy `@retained.turn-advancement` receipts receive a fresh 7-day TTL from migration time, skip keys already present in the bounded store, drop oldest excess rows beyond available capacity without displacing newer bounded receipts, and delete only snapshotted legacy keys in chunks. On a bounded miss, `commitTurn()` continues to consult `@retained.turn-advancement` so late legacy writers cannot cause duplicate turns to report `committed`. Rolling back to a version that reads only `@retained.turn-advancement` will not see receipts written only to the bounded namespace. Prompt, history and contributor output are never written to that store.
 
 A later-loaded plugin reuses the process's existing compatible v1 registry,
@@ -58,14 +58,13 @@ avoid reusing a single-slot registry.
 | `disabledContributors` | `[]`    | Contributor IDs to exclude from ordinary fan-out.                                                                              |
 | `ephemeralCacheOptOut` | `false` | Set to true to add `cacheCheckpoint: false`. This can reduce intra-turn cache reuse on direct Anthropic tool loops.            |
 | `modelGuidance`        | off     | Short built-in guidance for listed models. See the next section.                                                               |
-| `runtimeContext`       | off     | Host-supplied facts about the current run. See the next section.                                                               |
 | `debugPerfTiming`      | `false` | Log per-contributor outcomes and durations. Assemblies with a run ID also emit `plugin:context-engine` timing events.          |
 
 The appended user message can cause OpenClaw’s optional decision-based tool prefilter to retain the full baseline toolset. The automated two-turn check uses a local OpenAI-compatible provider fixture. It does not measure cache performance or exercise Google or Anthropic transport behavior.
 
-## Per-model guidance and runtime context
+## Per-model guidance
 
-Both features are off by default and take effect on the next assembly after a config change. With both off, the engine returns the same output as before.
+Guidance is off by default. A config change takes effect on the next assembly.
 
 ```json
 {
@@ -73,12 +72,11 @@ Both features are off by default and take effect on the next assembly after a co
     "enabled": true,
     "agents": ["main"],
     "profiles": { "grok-4.7": "grok", "muse-spark-1.3": "muse" }
-  },
-  "runtimeContext": { "enabled": true, "agents": ["main"] }
+  }
 }
 ```
 
-`agents` limits a feature to those agent IDs. The engine uses the agent ID from the host's session target, then the run capture or the session key. Leave it out to include every agent. An empty list is invalid, and an unknown agent never matches a list. `profiles` maps a model name to one of the built-in prompts, `grok` or `muse`, in [`src/model-guidance.ts`](src/model-guidance.ts). The example shows the default list. Setting `profiles` replaces it. Other models, including GPT, get no guidance.
+`agents` limits guidance to those agent IDs. The engine uses the agent ID from the host's session target, then the run capture or the session key. Leave it out to include every agent. An empty list is invalid, and an unknown agent never matches a list. `profiles` maps a model name to one of the built-in prompts, `grok` or `muse`, in [`src/model-guidance.ts`](src/model-guidance.ts). The example shows the default list. Setting `profiles` replaces it. Other models, including GPT, get no guidance.
 
 ### Model names
 
@@ -92,7 +90,7 @@ Write the plain model name as the key, without a provider. The engine removes on
 
 ### Placement
 
-The engine puts both blocks in one ephemeral user message after the contributor envelope and before the user's message. They do not use `systemPromptAddition`. OpenClaw 2026.12.18 stores the complete system prompt, including that addition, in the transcript as `openclaw.system-prompt`. A system prompt that changes with the model or the turn also comes before the conversation history, so providers could no longer reuse the cached history. The cost of this placement is that a user-role message carries less authority than a system prompt. A turn that had no envelope before also gains one, so the provider reads that turn's messages again on the next turn.
+The engine puts the guidance in an ephemeral user message of its own, called notes below. It goes after the contributor envelope and before the user's message. It does not use `systemPromptAddition`. OpenClaw 2026.12.18 stores the complete system prompt, including that addition, in the transcript as `openclaw.system-prompt`. A system prompt that changes with the model also comes before the conversation history, so providers could no longer reuse the cached history. The cost of this placement is that a user-role message carries less authority than a system prompt. A turn that had no envelope before also gains one, so the provider reads that turn's messages again on the next turn.
 
 The history can already hold the current message, for example after a failover. The engine must then put the notes before it, not at the end. It adds notes only in the cases below. Each one rests on data that the host stored with a message, or on the engine's own record of the turn. Everything else goes without notes, because no notes are better than misplaced ones.
 
@@ -111,7 +109,7 @@ A message is provably older in these cases only:
 - It is the result of a tool call in an older reply. The run ID of the result does not matter, because the host can fill in a missing result later and sign it with the run of that moment.
 - It is a notice: a `custom` message, a user message that the host marked `synthetic`, a reply from the provider `openclaw`, or an envelope that this engine built. Notices can appear at any time, so they only do not count against a new turn.
 
-The engine never reads the text of a message or a prompt for this. It also ignores `runtimeContext.currentMessageId`, because that ID can name the message that the current one replies to. This happens after a restart, and on some channels with every reply.
+The engine never reads the text of a message or a prompt for this. It also ignores the host's `runtimeContext.currentMessageId`, because that ID can name the message that the current one replies to. This happens after a restart, and on some channels with every reply.
 
 | Surface                                          | New turn                                                                               | Goes without notes                                                                                     |
 | ------------------------------------------------ | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -122,46 +120,31 @@ The engine never reads the text of a message or a prompt for this. It also ignor
 
 A failover or retry continues from the record of the first call of its run. If the history was unclear in that call, there is no such record, and a later call needs one of the other cases.
 
-OpenClaw assembles again for each failover attempt and passes that attempt's model. The engine derives both blocks on every call and never caches them with contributor output, so a fallback model cannot receive the previous model's guidance.
+OpenClaw assembles again for each failover attempt and passes that attempt's model. The engine derives the guidance on every call and never caches it with contributor output, so a fallback model cannot receive the previous model's guidance.
 
-| Assembly path                                                        | Guidance    | Runtime context             | Reason                                                                                                                                                                        |
-| -------------------------------------------------------------------- | ----------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Normal turn, no contributors, contributor failure or aborted fan-out | Yes         | Yes                         | Neither block depends on contributors.                                                                                                                                        |
-| Memo hit in a tool loop or retry                                     | Yes         | Yes                         | Derived from the model of this call. The text and timestamp stay identical within a turn.                                                                                     |
-| Low headroom                                                         | If it fits  | If both fit                 | Contributors get the room that is left after the notes that fit. Runtime context is dropped before guidance. If neither fits, contributors keep the whole budget.             |
-| Internal turn                                                        | Yes         | No                          | The reply can still reach a person, but there is no inbound message to describe.                                                                                              |
-| Empty prompt, such as an image-only message                          | Yes         | Yes                         | The model still answers the speaker.                                                                                                                                          |
-| Failover or retry after the host stored the current message          | Yes         | Yes                         | They go before that message, not at the end. The host's tool loop replays everything from it on, so notes after it would appear twice. This holds if older messages are gone. |
-| First sight of a run whose current message is already in the history | If named    | If named                    | They go before the message if it has the key of the run. Otherwise nothing tells it from an old message that nobody answered.                                                 |
-| An unknown message after the last older reply                        | No          | No                          | Examples are a branch or compaction summary, a reply without a valid run ID, and a message that got no reply. Each can be, hide or follow the current message.                |
-| New turn after a failed or aborted one                               | If provable | If provable                 | They go at the end if the earlier run left a stored reply, or if its input carries the ID of the run that the engine saw before.                                              |
-| Summary without a reply of an earlier run after it                   | No          | No                          | Compaction may have hidden the current message. Notes return once the run names its input or a later reply is stored.                                                         |
-| Replay without a prompt                                              | Yes         | As at the start of the turn | Notes stay where they are. An internal turn stays internal. Notes that no longer apply are removed, for example after a config change.                                        |
-| Memory flush                                                         | No          | No                          | The model writes files for the host and nobody reads a reply.                                                                                                                 |
-| Assembly that fails before the budget check in `reserve()`           | No          | No                          | It is not known whether the notes fit.                                                                                                                                        |
-| `enabled: false`, or an engine disposed before or during assembly    | No          | No                          | Notes from an earlier call are removed first. Otherwise the features leave the history as it is.                                                                              |
-
-### Runtime context fields
-
-The block is one line of JSON marked as reference data. Each value must look like an identifier. Anything else is omitted.
-
-| Field        | Source for the current attempt                                                                                                                                             |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model`      | `params.model`                                                                                                                                                             |
-| `provider`   | `params.runtimeSettings.model.provider`                                                                                                                                    |
-| `channel`    | `params.runtimeContext.messageChannel`, or `messageProvider`                                                                                                               |
-| `senderId`   | `params.runtimeContext.senderId`, only for numeric IDs such as Discord's and for LINE user IDs. Names, handles, phone numbers with `+` and email addresses are never sent. |
-| Reply target | Omitted. The SDK gives a context engine no reply field for the current turn.                                                                                               |
-
-The host already shows the model most of these facts in its own prompt sections, so enable this block only if repeating them next to the message helps.
+| Assembly path                                                        | Guidance    | Reason                                                                                                                                                                        |
+| -------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Normal turn, no contributors, contributor failure or aborted fan-out | Yes         | Guidance does not depend on contributors.                                                                                                                                     |
+| Memo hit in a tool loop or retry                                     | Yes         | Derived from the model of this call. The text and timestamp stay identical within a turn.                                                                                     |
+| Low headroom                                                         | If it fits  | Contributors get the room that is left after the guidance. If it does not fit, they keep the whole budget.                                                                    |
+| Internal turn                                                        | Yes         | The reply can still reach a person.                                                                                                                                           |
+| Empty prompt, such as an image-only message                          | Yes         | The model still answers the speaker.                                                                                                                                          |
+| Failover or retry after the host stored the current message          | Yes         | They go before that message, not at the end. The host's tool loop replays everything from it on, so notes after it would appear twice. This holds if older messages are gone. |
+| First sight of a run whose current message is already in the history | If named    | They go before the message if it has the key of the run. Otherwise nothing tells it from an old message that nobody answered.                                                 |
+| An unknown message after the last older reply                        | No          | Examples are a branch or compaction summary, a reply without a valid run ID, and a message that got no reply. Each can be, hide or follow the current message.                |
+| New turn after a failed or aborted one                               | If provable | They go at the end if the earlier run left a stored reply, or if its input carries the ID of the run that the engine saw before.                                              |
+| Summary without a reply of an earlier run after it                   | No          | Compaction may have hidden the current message. Notes return once the run names its input or a later reply is stored.                                                         |
+| Replay without a prompt                                              | Yes         | Notes stay where they are. Notes that no longer apply are removed, for example after a config change.                                                                         |
+| Memory flush                                                         | No          | The model writes files for the host and nobody reads a reply.                                                                                                                 |
+| Assembly that fails before the budget check in `reserve()`           | No          | It is not known whether the notes fit.                                                                                                                                        |
+| `enabled: false`, or an engine disposed before or during assembly    | No          | Notes from an earlier call are removed first. Otherwise the history stays as it is.                                                                                           |
 
 ### Limits
 
-- Generic CLI backends use only `systemPromptAddition` from a context engine and ignore assembled messages. They receive neither block, and no contributor envelope.
-- OpenClaw can hide the model identity from a session with `blindPrompt`, but does not tell the context engine. `runtimeContext` would reveal it, so leave the feature off for agents that run blind sessions. The guidance text names no model.
+- Generic CLI backends use only `systemPromptAddition` from a context engine and ignore assembled messages. They receive no guidance and no contributor envelope.
 - Notes need the run IDs that OpenClaw stores. The host normally writes one with each reply that it stores for a run, and failover attempts of the run share it. The ID says which run wrote the message. It does not prove the order of turns for every message: a tool result that the host fills in later can carry the ID of the current run, and notices can carry the ID of any run. If the last reply of a session has no valid ID, for example because it was imported, the next turn goes without notes. The turn after it has them again.
 - If the plugin is loaded in the middle of a run, that turn has notes only if the run names its input.
-- `before_model_resolve` reports the run ID once per run, and the engine drops it after a finished attempt. If the host then retries without an ID, the engine continues the run that it saw start and has not seen settle.
+- `before_model_resolve` reports the run ID once per run, and the engine drops it after a successful attempt. If the host then retries without an ID, the engine continues the run that it saw start and has not seen settle.
 - A locked model does not trigger `before_model_resolve`, so the engine gets no run ID. See the table of surfaces above.
 
 ## Selective compaction
@@ -187,7 +170,7 @@ pnpm exec prettier --check .
 pnpm pack --dry-run
 ```
 
-The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A second session runs in a temporary Gateway on a free loopback port, enables both features and keeps a short history window. Its first two turns fail over and call a tool. In the third, the fallback attempt loses all older messages, gets an empty answer, retries in the same run and calls a tool. The next turn fails on every model and leaves an unanswered message, and the last turn follows it. The check confirms that each of these requests carries exactly one set of notes, for its own model and before the current message. None of the notes may be stored. It removes the fixture after the check.
+The loader check creates a private, temporary OpenClaw home, stages the built package, validates the selected slot, and runs two embedded CLI turns against a loopback fixture. It checks the actual model requests and reads the isolated agent SQLite transcript, including persisted prompt projections. A second session runs in a temporary Gateway on a free loopback port, enables guidance and keeps a short history window. Its first two turns fail over and call a tool. In the third, the fallback attempt loses all older messages, gets an empty answer, retries in the same run and calls a tool. The next turn fails on every model and leaves an unanswered message, and the last turn follows it. The check confirms that each of these requests carries exactly one set of notes, for its own model and before the current message. None of the notes may be stored. It removes the fixture after the check.
 
 ## All-or-nothing context
 

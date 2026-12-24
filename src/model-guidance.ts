@@ -1,5 +1,3 @@
-import type { AgentScope } from "./config.js";
-
 /**
  * Short, principle-level corrections for models that misread the shared persona.
  * They never name a model: some sessions hide the model identity from the model.
@@ -18,8 +16,10 @@ export const GUIDANCE = {
 } as const;
 export type GuidanceProfile = keyof typeof GUIDANCE;
 
-export interface ModelGuidanceConfig extends AgentScope {
+export interface ModelGuidanceConfig {
   enabled: boolean;
+  /** Omitted means every agent. */
+  agents?: string[];
   /** Pure model name to built-in profile. */
   profiles: Record<string, GuidanceProfile>;
 }

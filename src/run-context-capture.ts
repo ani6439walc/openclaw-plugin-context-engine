@@ -1,5 +1,5 @@
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { isInternalTurn, isOwnEnvelope } from "./envelope.js";
+import { isOwnEnvelope } from "./envelope.js";
 import type { TurnContextRunMetadata } from "./registry.js";
 
 type Identity = Pick<TurnContextRunMetadata, "sessionId" | "sessionKey">;
@@ -97,7 +97,6 @@ interface Turn {
   startedAtMs: number;
   /** Keys of the user messages from before the current one. Undefined if that is unclear. */
   earlier?: ReadonlySet<string>;
-  internal: boolean;
   trigger?: string;
   /** The host reported the end of the run, so the next call starts another turn. */
   settled?: boolean;
@@ -238,7 +237,6 @@ export class TurnLifecycle {
         runId,
         previousRunId: known?.runId === runId ? undefined : known?.runId,
         startedAtMs: Date.now(),
-        internal: isInternalTurn(prompt),
         trigger: run?.trigger,
       };
       turn.earlier = earlierKeys(messages, turn);
