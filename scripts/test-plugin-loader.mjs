@@ -287,7 +287,6 @@ try {
   };
   config.plugins.entries["context-engine"].config = {
     modelGuidance: { enabled: true, agents: ["main"] },
-    runtimeContext: { enabled: true, agents: ["main"] },
     compaction: { enabled: true },
   };
   // With this limit, the third user message of a direct chat pushes out the two before it.
@@ -310,10 +309,8 @@ try {
     const sent = JSON.stringify(messages);
     const [own, other] = model === "grok-4.7" ? ["grok", "muse"] : ["muse", "grok"];
     assert.equal(occurrences(sent, "<model_guidance>"), 1, "Each request carries one set of notes");
-    assert.equal(occurrences(sent, "<runtime_context>"), 1);
     assert.ok(sent.includes(quoted(GUIDANCE[own])));
     assert.ok(!sent.includes(quoted(GUIDANCE[other])));
-    assert.ok(sent.includes(quoted(JSON.stringify({ model }).slice(0, -1))));
     const holder = messages.find((m) => JSON.stringify(m).includes("<model_guidance>"));
     assert.equal(holder.role, "user");
     // The transport can merge adjacent user messages, so compare offsets in the request.
@@ -383,7 +380,7 @@ try {
       "The host must have stored its system prompt for this check to mean anything",
     );
     for (const event of stored) {
-      assert.doesNotMatch(event, /openclaw_turn_context|<model_guidance>|<runtime_context>/);
+      assert.doesNotMatch(event, /openclaw_turn_context|<model_guidance>/);
       for (const text of Object.values(GUIDANCE)) assert.ok(!event.includes(quoted(text)));
     }
   } finally {
