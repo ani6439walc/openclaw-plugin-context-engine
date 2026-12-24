@@ -26,7 +26,10 @@ const identity = { sessionId: "s", sessionKey: "agent:main:discord:channel:1" };
 const user = (content: string, timestamp = 1): Message => ({ role: "user", content, timestamp });
 const assistant = (content: unknown[], stopReason = "stop") =>
   ({ role: "assistant", content, stopReason, timestamp: 2 }) as unknown as Message;
-const history = [user("earlier"), assistant([{ type: "text", text: "reply" }])];
+/** The host stores the run ID with each reply and tool result. */
+const by = (runId: string, msg: Message) =>
+  Object.assign({ ...msg }, { __openclaw: { runId } }) as Message;
+const history = [user("earlier"), by("a", assistant([{ type: "text", text: "reply" }]))];
 const toolCall = assistant([{ type: "toolCall", id: "c1", name: "read", arguments: {} }]);
 const toolResult = {
   role: "toolResult",
@@ -37,7 +40,8 @@ const toolResult = {
   timestamp: 3,
 } as Message;
 
-function setup(config: Record<string, unknown> = both) {
+/** The run hook has fired for run r1, as it does in the Gateway, unless `hasRun` is false. */
+function setup(config: Record<string, unknown> = both, hasRun = true) {
   const hooks = new Map<string, (...args: any[]) => unknown>();
   const store = {
     lookup: vi.fn(async (): Promise<unknown> => undefined),
@@ -66,6 +70,9 @@ function setup(config: Record<string, unknown> = both) {
       },
     },
   } as unknown as OpenClawPluginApi);
+  const capture = (extra = {}) =>
+    hooks.get("before_model_resolve")!({}, { ...identity, runId: "r1", trigger: "user", ...extra });
+  if (hasRun) capture();
   return {
     engine,
     store,
@@ -74,8 +81,7 @@ function setup(config: Record<string, unknown> = both) {
       fn: (r: TurnContextRequest) => Promise<any> = async () => ({ ephemeralContext: "EVIDENCE" }),
       id = "a",
     ) => getOrCreateTurnContextRegistry().register({ id, priority: 10, prepareTurnContext: fn }),
-    capture: (extra = {}) =>
-      hooks.get("before_model_resolve")!({}, { ...identity, runId: "r1", ...extra }),
+    capture,
     /** One attempt finished. The host can still retry within the same run. */
     attemptEnd: (runId?: string) =>
       hooks.get("agent_end")!({ success: true }, { ...identity, runId }),
@@ -292,212 +298,275 @@ it("sends one copy when the host retries after a finished attempt", async () => 
   const again = "Continue from the current state.";
   for (const hasRun of [true, false]) {
     delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
-    const { engine, capture, attemptEnd } = setup();
-    if (hasRun) capture({ trigger: "user" });
-    await engine.assemble(turn("grok-4.7"));
+    const { engine, attemptEnd } = setup(both, hasRun);
+    const before = hasRun ? history : [];
+    const first = await engine.assemble(turn("grok-4.7", { messages: before }));
+    expect(count(first.messages)).toBe(1);
     attemptEnd(hasRun ? "r1" : undefined);
-    const messages = [...history, stored("ask", "r1:user"), assistant([])];
+    const messages = [...before, stored("ask", "r1:user"), assistant([])];
     const input = turn("grok-4.7", { prompt: again, messages });
     const retry = await engine.assemble(input);
-    expect(noteAt(retry.messages)).toBe(history.length);
-    expect(await toolLoop(engine, retry.messages, input)).toEqual(retry.messages);
+    // Without a run ID, the retry could also be another turn.
+    expect(noteAt(retry.messages)).toBe(hasRun ? before.length : -1);
+    const looped = await toolLoop(engine, retry.messages, input);
+    if (hasRun) expect(looped).toEqual(retry.messages);
+    // In the loop, the host passes only what precedes the current message.
+    expect(noteAt(looped)).toBe(before.length);
+    expect(count(looped)).toBe(1);
   }
 });
 it("appends notes on a new turn after an unanswered one", async () => {
   for (const hasRun of [true, false])
     for (const tail of [[], [custom], [failed], [assistant([], "aborted")]]) {
       delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
-      const { engine, add, capture, settle } = setup();
+      const { engine, add, capture, settle } = setup(both, hasRun);
       add();
-      if (hasRun) capture({ runId: "r0", trigger: "user" });
+      if (hasRun) capture({ runId: "r0" });
       await engine.assemble(turn("grok-4.7", { prompt: "lost" }));
-      // A new run ID is enough. Without one, the host has to report that the run is over.
-      if (hasRun) capture({ trigger: "user" });
-      else settle("r0");
+      settle("r0");
+      if (hasRun) capture();
       const messages = [...history, lost, ...tail];
       const result = await engine.assemble(turn("grok-4.7", { messages }));
       expect(result.messages.slice(0, messages.length)).toEqual(messages);
-      expect(result.messages).toHaveLength(messages.length + 2);
-      expect(text([result.messages.at(-2)!])).toContain("EVIDENCE");
-      expect(noteAt(result.messages)).toBe(messages.length + 1);
+      expect(text([result.messages[messages.length]])).toContain("EVIDENCE");
+      // Without run IDs, nothing shows whose message it is.
+      expect(result.messages).toHaveLength(messages.length + (hasRun ? 2 : 1));
+      expect(noteAt(result.messages)).toBe(hasRun ? messages.length + 1 : -1);
     }
 });
 const answer = assistant([{ type: "text", text: "reply" }]);
+const old = [stored("old", "a:user"), by("a", answer)];
 const channel = (content: string, id: string, key = "channel-user:v1:" + id) =>
   Object.assign(stored(content, key), { __openclaw: { transport: { messageId: id } } });
-/** The first call that the plugin sees of a run. A run ID is known only if `hasRun` is set. */
-function firstCall(
-  messages: Message[],
-  extra: Partial<Assemble> = {},
-  hasRun = true,
-  contributor = true,
-) {
+/** A new plugin instance, so that its first call is the first one that it sees of the run. */
+function firstCall(messages: Message[], extra: Partial<Assemble> = {}, hasRun = true) {
   delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
-  const s = setup();
-  if (contributor) s.add();
-  if (hasRun) s.capture({ trigger: "user" });
-  return { ...s, input: turn("grok-4.7", { messages, ...extra }) };
+  return { ...setup(both, hasRun), input: turn("grok-4.7", { messages, ...extra }) };
 }
 const replying = (currentMessageId?: string) => ({
   runtimeContext: { messageChannel: "discord", currentMessageId },
 });
-const tails = [[], [failed], [answer], [toolCall, toolResult, stored("steer", "s:user"), failed]];
-const REFRESHED = "A plugin was reloaded while you were working. Continue the current task";
+/** Prompts of the host for a run that goes on, as they are and reworded. */
+const again = [
+  RETRY + "ask",
+  "[Trying again: the last attempt did not finish]\n\nask",
+  "A plugin was reloaded while you were working. Continue the current task",
+  "Plugins changed during this task. Carry on from the transcript",
+  "Continue from the current state.",
+];
 
-it("places notes before a current message that was there at first sight", async () => {
-  // The host names it through the run ID, or through the channel's message ID.
-  const cases: Array<[Message, Partial<Assemble>, boolean]> = [];
-  for (const prompt of ["ask", RETRY + "ask", REFRESHED, "Continue from the current state."])
-    cases.push([stored("ask", "r1:user"), { prompt }, true]);
-  for (const prompt of ["ask", "[context]\n\nask", RETRY + "ask", REFRESHED])
-    for (const hasRun of [true, false])
-      cases.push([channel("ask", "m1"), { prompt, ...replying("m1") }, hasRun]);
-  for (const [current, extra, hasRun] of cases)
-    for (const before of [[], history, [lost, failed], [channel("old", "m0"), failed]])
-      for (const tail of tails) {
+it("places notes before a current message that the host names at first sight", async () => {
+  const cases: Array<[Message, Partial<Assemble>]> = [];
+  for (const prompt of ["ask", ...again]) cases.push([stored("ask", "r1:user"), { prompt }]);
+  for (const prompt of ["ask", "[context]\n\nask", ...again.filter((p) => p.includes("ask"))])
+    cases.push([channel("ask", "m1"), { prompt, ...replying("m1") }]);
+  const steer = stored("steer", "s:user");
+  for (const [current, extra] of cases)
+    for (const before of [[], old, [...old, lost], [channel("old", "m0")]])
+      for (const tail of [[], [by("r1", answer)], [by("r1", toolCall), toolResult, steer]]) {
         const messages = [...before, current, ...tail];
-        const { engine, input, settle } = firstCall(messages, extra, hasRun, false);
-        const first = await engine.assemble(input);
-        expect(noteAt(first.messages)).toBe(before.length);
-        expect(count(first.messages)).toBe(1);
+        const { engine, input } = firstCall(messages, extra);
+        const { messages: sent } = await engine.assemble(input);
+        expect(noteAt(sent)).toBe(before.length);
+        expect(count(sent)).toBe(1);
         const { idempotencyKey: key } = current as unknown as { idempotencyKey: string };
-        expect(await toolLoop(engine, first.messages, input, key)).toEqual(first.messages);
+        expect(await toolLoop(engine, sent, input, key)).toEqual(sent);
         // Later attempts read the history again, whole or without the older input.
         for (const older of [before, []]) {
-          const again = [...older, current, ...tail, failed];
-          const retry = await engine.assemble({ ...input, messages: again });
+          const retry = await engine.assemble({ ...input, messages: [...older, current, ...tail] });
           expect(noteAt(retry.messages)).toBe(older.length);
           expect(count(retry.messages)).toBe(1);
         }
-        settle();
-        const done = [...messages, answer];
-        const next = await engine.assemble(turn("grok-4.7", { prompt: "next", messages: done }));
-        expect(noteAt(next.messages)).toBe(done.length);
       }
 });
 it("skips notes at first sight if the current message may be there but is not named", async () => {
-  const current = stored("ask", "random:user");
-  const collected = stored("ask", "followup-collect:s:1");
-  const cases: Array<[Message[], Partial<Assemble>]> = [
-    [[...history, current, failed], { prompt: "ask" }],
-    [[current, failed], { prompt: RETRY + "ask" }],
-    [[current, toolCall, toolResult, stored("steer", "s:user"), failed], { prompt: "Go on." }],
-    // The host can swap plugins after an answer and continue the same run.
-    [[current, answer], { prompt: REFRESHED }],
-    // Merged channel messages are stored without a message ID.
-    [[channel("old", "m0"), collected, failed], { prompt: "ask", ...replying("m1") }],
-    // A continuation after a restart names the message that it replies to.
-    [[channel("old", "m0"), failed], { prompt: "Restarted.", ...replying("m0") }],
-    // Another surface cannot tell whether the channel message is run again.
-    [[channel("ask", "m0"), failed], { prompt: "ask" }],
+  const asked = stored("ask", "random:user");
+  const steer = stored("steer", "s:user");
+  const histories = [
+    [...old, asked],
+    [...old, asked, by("r1", answer)],
+    [asked, by("r1", toolCall), by("r1", toolResult), steer],
+    // Compaction can hide the current message, and other replies can lack a run ID.
+    [summary],
+    [asked, answer],
+    [...old, user("ask")],
+    // Merged channel messages have no message ID. A steer has one.
+    [...old, stored("ask", "followup-collect:s:1"), channel("steer", "m2")],
+    // The host names the message that a continuation replies to, not the current one.
+    [...old, channel("old", "m1"), custom],
+    [channel("old", "m1"), by("a", answer), asked],
   ];
-  for (const [messages, extra] of cases) {
-    const { engine, input, settle } = firstCall(messages, extra, false);
-    // The whole turn goes without, so that a later attempt cannot take a steer for the input.
-    for (const more of [[], [stored("steer", "s2:user"), failed]]) {
-      const result = await engine.assemble({ ...input, messages: [...messages, ...more] });
-      expect(count(result.messages)).toBe(0);
-      expect(text(result.messages)).toContain("EVIDENCE");
-    }
-    settle();
-    const done = [...messages, answer];
-    const next = await engine.assemble(turn("grok-4.7", { prompt: "next", messages: done }));
-    expect(noteAt(next.messages)).toBe(done.length + 1);
+  // Rewording a host prompt changes nothing, because the engine does not read it.
+  for (const messages of histories)
+    for (const prompt of again)
+      for (const hasRun of [true, false]) {
+        const { engine, input, add } = firstCall(messages, { prompt, ...replying("m1") }, hasRun);
+        add();
+        // The whole turn goes without, so that a later attempt cannot take a steer for the input.
+        for (const more of [[], [stored("steer", "s2:user"), failed]]) {
+          const result = await engine.assemble({ ...input, messages: [...messages, ...more] });
+          expect(count(result.messages)).toBe(0);
+          expect(text(result.messages)).toContain("EVIDENCE");
+        }
+      }
+});
+const aborted = by("r0", assistant([], "aborted"));
+// The host adds results and notices by itself, also in the middle of a turn.
+const result = { ...answer, provider: "openclaw", model: "automation-result" } as Message;
+const notice = { ...user("notice"), synthetic: true } as Message;
+const stop = { provider: "openclaw", openclawAbort: { runId: "r0" } };
+const stopped = { ...aborted, ...stop } as Message;
+it.each<[string, Message[], Partial<Assemble>?]>([
+  ["any surface, first turn", []],
+  ["any surface, first turn with a host note", [custom, result, notice]],
+  ["Discord, after a scheduler notice", [...old, notice], replying("m1")],
+  ["Control UI, after a background result", [...old, result, by("r9", result)]],
+  ["Discord, answered", [channel("old", "m0"), by("r0", answer)], replying("m1")],
+  ["Discord, failed without a reply", [...old, channel("old", "m0"), custom], replying("m1")],
+  ["Discord, failed on the first turn", [channel("old", "m0"), custom], replying("m1")],
+  ["Discord, after a merged message", [...old, stored("x", "followup-collect:s:1"), aborted]],
+  ["Discord, continued after a restart", [channel("old", "m1"), by("r0", answer)], replying("m1")],
+  ["LINE, answered", [channel("old", "4001"), by("r0", answer)], replying("4002")],
+  ["Control UI, answered", [stored("old", "r0:user"), by("r0", answer)]],
+  ["Control UI, stopped in a reply", [stored("old", "r0:user"), aborted]],
+  ["Control UI, stopped by the Gateway", [stored("old", "r0:user"), stopped]],
+  ["Control UI, stopped in a tool", [stored("old", "r0:user"), by("r0", toolCall), toolResult]],
+  ["RPC, answered", [stored("old", "rpc-1:user"), by("rpc-1", answer)]],
+  ["cron, answered", [stored("old", "random:user"), by("r0", answer)]],
+])("appends notes on a new turn at first sight: %s", async (_name, messages, extra) => {
+  const { engine, input } = firstCall(messages, extra);
+  const { messages: sent } = await engine.assemble(input);
+  expect(noteAt(sent)).toBe(messages.length);
+  expect(count(sent)).toBe(1);
+  // The host cuts before the message that it adds after the notes.
+  expect((await engine.assemble({ ...input, messages: sent })).messages).toEqual(sent);
+});
+it("knows a turn without any reply by the run that it saw before", async () => {
+  // Such a turn leaves no run ID in the history. The Control UI has no message IDs either.
+  const s = firstCall(old);
+  for (const [index, runId] of ["r1", "r2", "r3"].entries()) {
+    s.capture({ runId, trigger: "user" });
+    const failures = ["r1", "r2"]
+      .slice(0, index)
+      .flatMap((id) => [stored("x", id + ":user"), custom]);
+    const messages = [...old, ...failures];
+    const { messages: sent } = await s.engine.assemble({ ...s.input, messages });
+    expect(noteAt(sent)).toBe(messages.length);
+    s.settle(runId);
+  }
+  // A new plugin instance has not seen it, so nothing rules the message out.
+  const unseen = firstCall([...old, stored("x", "r0:user"), custom]);
+  expect(count((await unseen.engine.assemble(unseen.input)).messages)).toBe(0);
+});
+it("does not take a call for the same turn only because both lack a run ID", async () => {
+  // Hooks can belong to another registration. Then the engine never hears that a run ended.
+  for (const more of [[by("a", answer)], [custom]]) {
+    const { engine, input } = firstCall([], {}, false);
+    expect(noteAt((await engine.assemble(input)).messages)).toBe(0);
+    const messages = [stored("ask", "a:user"), ...more];
+    const next = await engine.assemble({ ...input, prompt: "next", messages });
+    expect(count(next.messages)).toBe(0);
   }
 });
-it("appends notes at first sight of a new turn", async () => {
-  const cases: Array<[Message[], Partial<Assemble>]> = [
-    [[], {}],
-    [history, {}],
-    // The last message was answered, so the turn that it started is over.
-    [[stored("old", "r0:user"), answer], {}],
-    [[lost, failed, stored("old", "r0:user"), toolCall, toolResult, answer], {}],
-    // An unanswered message with another ID belongs to an earlier turn.
-    [[channel("old", "m0"), failed], replying("m1")],
-    [[channel("old", "m0"), channel("older", "m-1"), toolCall, toolResult], replying("m1")],
-    // A continuation after a restart replies to a message that was answered.
-    [[channel("old", "m0"), answer], { prompt: "Restarted.", ...replying("m0") }],
-  ];
-  for (const [messages, extra] of cases)
-    for (const hasRun of [true, false]) {
-      const { engine, input } = firstCall(messages, extra, hasRun);
-      const { messages: sent } = await engine.assemble(input);
-      expect(noteAt(sent)).toBe(messages.length + 1);
+it("does not take a later message for a current one without a key", async () => {
+  // Some callers store no key. The host cannot split the history there either.
+  const { engine, input } = firstCall(old);
+  expect(noteAt((await engine.assemble(input)).messages)).toBe(old.length);
+  for (const more of [[failed], [by("r1", toolCall), toolResult, stored("steer", "s:user")]]) {
+    const result = await engine.assemble({ ...input, messages: [...old, user("ask"), ...more] });
+    expect(count(result.messages)).toBe(0);
+  }
+});
+it("does not take the current message for an older one after a result of another run", async () => {
+  const publication = by("r9", result);
+  for (const [current, isNamed] of [
+    [stored("ask", "r1:user"), true],
+    [channel("ask", "m1"), true],
+    [stored("ask", "random:user"), false],
+  ] as const) {
+    const messages = [...old, current, publication];
+    const first = firstCall(messages, replying("m1"));
+    const { messages: sent } = await first.engine.assemble(first.input);
+    expect(noteAt(sent)).toBe(isNamed ? old.length : -1);
+    const later = firstCall(old, replying("m1"));
+    await later.engine.assemble(later.input);
+    const retry = await later.engine.assemble({ ...later.input, messages });
+    expect(noteAt(retry.messages)).toBe(old.length);
+    expect(count(retry.messages)).toBe(1);
+  }
+});
+it("does not take a later message for a current one that compaction hid", async () => {
+  const steer = stored("steer", "s:user");
+  const work = [by("r1", toolCall), by("r1", toolResult)];
+  for (const rest of [
+    [steer, ...work],
+    [...work, steer],
+    [channel("steer", "m2"), ...work],
+  ]) {
+    const { engine, input } = firstCall(old, replying("m1"));
+    expect(noteAt((await engine.assemble(input)).messages)).toBe(old.length);
+    const hidden = await engine.assemble({ ...input, messages: [summary, ...rest] });
+    expect(count(hidden.messages)).toBe(0);
+    // The host still names a current message that compaction kept.
+    for (const kept of [stored("ask", "r1:user"), channel("ask", "m1")]) {
+      const messages = [summary, kept, ...rest];
+      const { messages: sent } = await engine.assemble({ ...input, messages });
+      expect(noteAt(sent)).toBe(1);
       expect(count(sent)).toBe(1);
-      // The host cuts before the message that it adds after the notes.
-      const looped = await engine.assemble({ ...input, messages: sent });
-      expect(looped.messages).toEqual(sent);
     }
+  }
 });
 // Every state of a call: is it the first one that the plugin sees of the run, does it have a
-// prompt, does the history hold the current message, and the last one from before the turn?
+// prompt, does the history hold the current message, and does it hold a reply of an earlier run?
 // Then where the notes go, and where if the host does not name the current message.
 it.each([
-  ["first", "prompt", "-", "last", "end", "end"],
-  ["first", "prompt", "-", "-", "end", "end"],
-  ["first", "prompt", "current", "last", "before", "none"],
+  ["first", "prompt", "-", "reply", "end", "end"],
+  ["first", "prompt", "-", "-", "none", "none"],
+  ["first", "prompt", "current", "reply", "before", "none"],
   ["first", "prompt", "current", "-", "before", "none"],
-  ["first", "-", "-", "last", "none", "none"],
+  ["first", "-", "-", "reply", "none", "none"],
   ["first", "-", "-", "-", "none", "none"],
-  ["first", "-", "current", "last", "none", "none"],
+  ["first", "-", "current", "reply", "none", "none"],
   ["first", "-", "current", "-", "none", "none"],
-  ["later", "prompt", "-", "last", "end", "end"],
+  ["later", "prompt", "-", "reply", "end", "end"],
   ["later", "prompt", "-", "-", "none", "none"],
-  ["later", "prompt", "current", "last", "before", "before"],
-  ["later", "prompt", "current", "-", "before", "before"],
-  ["later", "-", "-", "last", "end", "end"],
+  ["later", "prompt", "current", "reply", "before", "before"],
+  ["later", "prompt", "current", "-", "before", "none"],
+  ["later", "-", "-", "reply", "end", "end"],
   ["later", "-", "-", "-", "none", "none"],
-  ["later", "-", "current", "last", "before", "before"],
-  ["later", "-", "current", "-", "before", "before"],
+  ["later", "-", "current", "reply", "before", "before"],
+  ["later", "-", "current", "-", "before", "none"],
 ])("%s call, %s, holds %s %s: notes %s, unnamed %s", async (call, asks, holds, last, ...places) => {
-  const start = [stored("old", "a:user"), answer];
   for (const [index, key] of ["r1:user", "random:user"].entries())
-    for (const tail of [[failed], [toolCall, toolResult]])
+    for (const tail of [[failed], [by("r1", toolCall), by("r1", toolResult)]])
       for (const replayed of [false, true]) {
-        const older = last === "-" ? [summary] : start;
-        const { engine } = firstCall([], {}, true, false);
-        const notes = (await engine.assemble(turn("grok-4.7", { messages: [] }))).messages;
-        const { engine: tested } = firstCall([], {}, true, false);
-        if (call === "later") await tested.assemble(turn("muse-spark-1.3", { messages: start }));
+        // Without the reply, a summary stands for the older messages.
+        const older = last === "-" ? [summary] : old;
+        const other = firstCall([]);
+        const notes = (await other.engine.assemble(other.input)).messages;
+        const { engine } = firstCall([]);
+        if (call === "later") await engine.assemble(turn("muse-spark-1.3", { messages: old }));
         const rest = holds === "-" ? [] : [stored("ask", key), ...tail];
         const input = turn("grok-4.7", {
           prompt: asks === "-" ? undefined : "ask",
           messages: [...older, ...(replayed ? notes : []), ...rest],
         });
-        const { messages: sent } = await tested.assemble(input);
-        // A loop without a prompt can start no notes. Notes that are there keep their place.
-        const started = asks === "prompt" || rest.at(-1) !== toolResult;
-        const kept = replayed && (asks === "-" || places[index] !== "none" || call === "later");
-        const placed = kept || (started && places[index] !== "none");
+        const { messages: sent } = await engine.assemble(input);
+        // Notes that are there keep their place. A loop without a prompt cannot start any.
+        const starts = asks === "prompt" || rest.length < 3;
+        const placed = replayed || (starts && places[index] !== "none");
         expect(noteAt(sent)).toBe(placed ? older.length : -1);
         expect(count(sent)).toBe(placed ? 1 : 0);
         expect(sent.filter((m) => !count([m]))).toEqual([...older, ...rest]);
-        const looped = await toolLoop(tested, sent, input, key);
+        const looped = await toolLoop(engine, sent, input, key);
         expect(count(looped)).toBeLessThanOrEqual(1);
         if (placed) expect(looped).toEqual(sent);
       }
 });
-it("skips notes if a rewritten history holds neither the current nor the last message", async () => {
-  // This looks the same as a history that the host cut before the notes.
-  const plugin = setup();
-  const { engine, add } = plugin;
-  add();
-  await earlierRun(plugin);
-  await engine.assemble(turn("grok-4.7", { messages: [stored("older", "a:user", 1), lost] }));
-  for (const messages of [[], [summary], [stored("older", "a:user", 1)]]) {
-    const result = await engine.assemble(turn("grok-4.7", { messages }));
-    expect(count(result.messages)).toBe(0);
-    expect(text(result.messages)).toContain("EVIDENCE");
-  }
-  // The current message settles it.
-  const messages = [summary, stored("ask", "r1:user"), failed];
-  expect(noteAt((await engine.assemble(turn("grok-4.7", { messages }))).messages)).toBe(1);
-});
 it("knows where a turn started when a feature is turned on halfway", async () => {
-  for (const before of [{}, { ...both, enabled: false }]) {
+  for (const before of [{}, { modelGuidance: { enabled: true, agents: ["other"] } }]) {
     delete globalRegistry[TURN_CONTEXT_REGISTRY_SYMBOL];
-    const { engine, capture, setConfig } = setup(before);
-    capture({ trigger: "user" });
+    const { engine, setConfig } = setup(before);
     await engine.assemble(turn("grok-4.7"));
     setConfig(both);
     const messages = [...history, stored("ask", "r1:user"), failed];
@@ -734,8 +803,11 @@ it("limits each feature to its own agents", async () => {
   });
   const run = async (sessionKey: string | undefined) =>
     text(
-      (await engine.assemble(turn("grok-4.7", { sessionId: String(sessionKey), sessionKey })))
-        .messages,
+      (
+        await engine.assemble(
+          turn("grok-4.7", { sessionId: String(sessionKey), sessionKey, messages: [] }),
+        )
+      ).messages,
     );
   const main = await run("agent:main:main");
   expect(main).toContain("<model_guidance>");
@@ -744,20 +816,21 @@ it("limits each feature to its own agents", async () => {
   expect(restricted).not.toContain("<model_guidance>");
   expect(restricted).toContain("<runtime_context>");
   // An unknown agent never matches a list.
-  expect(await run(undefined)).toBe(text(history));
+  expect(await run(undefined)).toBe("[]");
   capture({ sessionId: "global", sessionKey: "global", agentId: "main" });
   expect(await run("global")).toContain("<model_guidance>");
 });
 it("takes the agent from the host when a pinned model leaves no run capture", async () => {
-  const { engine } = setup({
+  const config = {
     modelGuidance: { enabled: true, agents: ["main"] },
     runtimeContext: { enabled: true, agents: ["restricted"] },
-  });
+  };
   const assemble = (agentId: unknown, sessionKey = "global") =>
-    engine
-      .assemble(
+    setup(config, false)
+      .engine.assemble(
         turn("grok-4.7", {
           sessionKey,
+          messages: [],
           runtimeContext: { messageChannel: "discord", sessionTarget: { agentId } } as never,
         }),
       )
@@ -769,7 +842,7 @@ it("takes the agent from the host when a pinned model leaves no run capture", as
   expect(restricted).not.toContain("<model_guidance>");
   expect(restricted).toContain("<runtime_context>");
   expect(restricted).not.toContain("agentId");
-  expect(await assemble(42)).toBe(text(history));
+  expect(await assemble(42)).toBe("[]");
 });
 it("applies live configuration changes to the next assembly", async () => {
   const { engine, setConfig } = setup({});

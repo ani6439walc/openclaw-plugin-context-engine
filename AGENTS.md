@@ -30,11 +30,14 @@ configuration, and the turn lifecycle.
   and adds the rest back unseen. Use the same key to place notes, and add none if the
   boundary is unclear. Call `TurnLifecycle.turn()` on every assembly, also with the
   features off, because it records the keys that were there when the turn started.
-  At first sight of a run, those keys can include the current message. `turnStart()`
-  finds it by run ID or channel message ID, or proves that no stored message can be
-  the current one. Never take an unproven start for a new turn: mark it `unclear`.
-  Do not rely on the run capture for this: hooks and the engine can belong to
-  different registrations, as in `openclaw agent --local`. Derive both blocks from the
+  `turnStart()` holds the whole decision. The current message is the one that the host
+  names by run ID or channel message ID, or the first new one if all before it is
+  provably older. Only a history in which every message is provably older makes a new
+  turn. Never use the wording of a host prompt, and never take a failed match or
+  missing data for evidence: return `undefined`, and the turn goes without notes.
+  Messages that the host adds by itself prove nothing either, see `isHostNote()`.
+  Hooks and the engine can belong to different registrations, as in
+  `openclaw agent --local`, so the run ID can be missing. Derive both blocks from the
   parameters of the current call and never store them in the contributor memo. Do
   not move them to `systemPromptAddition`: the host saves it in the transcript as
   `openclaw.system-prompt`. `params.runtimeContext` also holds config, owner and

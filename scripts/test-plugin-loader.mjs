@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
 
@@ -26,25 +28,47 @@ const env = {
   TMPDIR: join(sandbox, "tmp"),
   NO_COLOR: "1",
 };
+const cli = join(root, "node_modules/openclaw/openclaw.mjs");
+const LOAD_ERROR =
+  /context-engine failed during load|degraded to "legacy"|turn advancement failed/i;
 async function run(...args) {
   console.log("openclaw", ...args);
-  const result = await promisify(execFile)(
-    process.execPath,
-    [join(root, "node_modules/openclaw/openclaw.mjs"), ...args],
-    {
-      cwd: sandbox,
-      env,
-      encoding: "utf8",
-      timeout: 90_000,
-    },
-  );
-  assert.doesNotMatch(
-    result.stderr,
-    /context-engine failed during load|degraded to "legacy"|turn advancement failed/i,
-  );
+  const result = await promisify(execFile)(process.execPath, [cli, ...args], {
+    cwd: sandbox,
+    env,
+    encoding: "utf8",
+    timeout: 90_000,
+  });
+  assert.doesNotMatch(result.stderr, LOAD_ERROR);
   return result.stdout;
 }
+/** Runs of one Gateway share a plugin instance and its hooks, as they do in production. */
+async function startGateway() {
+  const { port } = config.gateway;
+  const gateway = spawn(process.execPath, [cli, "gateway", "run"], { cwd: sandbox, env });
+  let output = "";
+  for (const stream of [gateway.stdout, gateway.stderr])
+    stream.on("data", (chunk) => (output += chunk));
+  const exited = once(gateway, "exit");
+  const stop = async () => {
+    gateway.kill("SIGTERM");
+    if (!(await Promise.race([exited, sleep(15_000)]))) {
+      gateway.kill("SIGKILL");
+      await exited;
+    }
+    assert.doesNotMatch(output, LOAD_ERROR);
+  };
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline; await sleep(250)) {
+    if (gateway.exitCode !== null) break;
+    const ready = await fetch(`http://127.0.0.1:${port}/readyz`).catch(() => undefined);
+    if (ready?.ok) return stop;
+  }
+  await stop();
+  throw new Error("The Gateway did not start:\n" + output.slice(-2000));
+}
 
+let config;
+let stopGateway;
 const requests = [];
 const attempts = [];
 let rejectAll = false;
@@ -129,7 +153,7 @@ try {
   );
   cpSync(join(root, "scripts/fixture.mjs"), join(fixture, "index.js"));
   cpSync(join(root, "dist/registry.js"), join(fixture, "registry.js"));
-  const config = {
+  config = {
     agents: {
       defaults: {
         workspace: env.OPENCLAW_WORKSPACE_DIR,
@@ -268,11 +292,18 @@ try {
   };
   // With this limit, the third user message of a direct chat pushes out the two before it.
   config.channels = { telegram: { enabled: false, dmHistoryLimit: 1 } };
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  await promisify(probe.close.bind(probe))();
+  const auth = { mode: "token", token: "local-fixture" };
+  config.gateway = { mode: "local", bind: "loopback", port, auth };
   writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  stopGateway = await startGateway();
   const { GUIDANCE } = await import(new URL("../dist/model-guidance.js", import.meta.url));
   const failoverKey = "agent:main:telegram:direct:1";
   const failoverTurn = (message) =>
-    run("agent", "--local", "--session-key", failoverKey, "--message", message, "--json");
+    run("agent", "--session-key", failoverKey, "--message", message, "--json");
   const quoted = (text) => JSON.stringify(text).slice(1, -1);
   const occurrences = (text, part) => text.split(part).length - 1;
   function checkNotes({ model, messages }, input) {
@@ -322,23 +353,23 @@ try {
       assert.doesNotMatch(sent, /TURN-ONE|TURN-TWO/, "The older input must be gone");
   }
 
-  // A turn that fails on every model leaves an unanswered message. Each command loads the plugin
-  // again, and this session has no message IDs, so nothing tells whether the next turn runs that
-  // message again. It goes without notes, and the one after it has them.
+  // A turn that fails on every model leaves an unanswered message without any run ID. The next
+  // turn is still known to be new, because the plugin saw that run.
   rejectAll = true;
   await assert.rejects(failoverTurn("LOST-TURN"));
   rejectAll = false;
   attempts.length = 0;
   await failoverTurn("TURN-FOUR");
   assert.equal(by("muse-spark-1.3").length, 1);
-  const unclear = JSON.stringify(by("grok-4.7")[0].messages);
-  assert.ok(unclear.includes("LOST-TURN"), "The unanswered message must stay in the history");
-  for (const { messages } of attempts)
-    assert.doesNotMatch(JSON.stringify(messages), /<model_guidance>|<runtime_context>/);
-  attempts.length = 0;
-  await failoverTurn("TURN-FIVE");
-  assert.equal(by("muse-spark-1.3").length, 1);
-  for (const attempt of attempts) checkNotes(attempt, "TURN-FIVE");
+  for (const attempt of attempts) {
+    const sent = checkNotes(attempt, "TURN-FOUR");
+    if (attempt.model === "grok-4.7")
+      assert.ok(sent.includes("LOST-TURN"), "The unanswered message must stay in the history");
+    if (sent.includes("LOST-TURN"))
+      assert.ok(sent.lastIndexOf("LOST-TURN") < sent.indexOf("<model_guidance>"));
+  }
+  await stopGateway();
+  stopGateway = undefined;
   const failoverDb = new DatabaseSync(join(state, "agents/main/agent/openclaw-agent.sqlite"), {
     readOnly: true,
   });
@@ -359,9 +390,10 @@ try {
     failoverDb.close();
   }
   console.log(
-    "Validated notes through failover, lost history, a retry, tool loops and an unclear start.",
+    "Validated notes in a Gateway through failover, lost history, a retry, tool loops and a failed turn.",
   );
 } finally {
+  await stopGateway?.().catch(console.error);
   server.closeAllConnections();
   server.close();
   rmSync(sandbox, { recursive: true, force: true });

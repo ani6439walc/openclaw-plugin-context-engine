@@ -26,7 +26,7 @@ import {
   type TurnContextContributor,
   type TurnContextRequest,
 } from "./registry.js";
-import { mayHideNotes, notesIndex, TurnLifecycle } from "./run-context-capture.js";
+import { notesIndex, TurnLifecycle } from "./run-context-capture.js";
 
 type Params = Parameters<ContextEngine["assemble"]>[0];
 type Message = Params["messages"][number];
@@ -233,14 +233,14 @@ export class UnifiedContextEngine implements ContextEngine {
     const rest = kept ? { ...params, messages } : params;
     const replaying = params.prompt === undefined;
     const { notes, turn } = this.prepareNotes(rest);
-    const inPlace = replaying && kept !== undefined;
-    // Without a certain place, no notes are better than a second copy.
+    // Notes that are there already went before the current message.
+    const inPlace = kept !== undefined;
+    // Without a certain place, no notes are better than misplaced ones.
     const placeable =
       inPlace ||
       (turn &&
-        !turn.unclear &&
         !(replaying && isMidTurn(messages.at(-1))) &&
-        (kept !== undefined || !mayHideNotes(messages, turn)));
+        notesIndex(messages, turn) !== undefined);
     if (!notes.length || !placeable) return this.assembleContributors(rest);
     // Empty until the budget check. Assembly can end before it, or while it waits.
     const checked: { note?: Message } = {};
@@ -252,7 +252,6 @@ export class UnifiedContextEngine implements ContextEngine {
       return checked.note ? estimateTokens([checked.note]) : 0;
     });
     const { note } = checked;
-    // A host loop that omits the prompt replays the current turn with the notes in place.
     const before = inPlace
       ? params.messages.slice(0, placed).filter((m) => !isNotesMessage(m))
       : [];
