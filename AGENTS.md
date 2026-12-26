@@ -60,8 +60,12 @@ This is an original standalone plugin with no upstream plugin fork. On OpenClaw
 upgrades, check the host's ContextEngine SDK, including
 `delegateCompactionToRuntime`, transcript fencing and atomic turn advancement,
 and `api.runtime.state.openKeyedStoreV2`. The package compatibility pins and
-local verification target [OpenClaw `2026.12.18`][openclaw-context]. The host
-`src/context-engine` directory is unchanged since `v2026.12.15`.
+local verification target [OpenClaw `2026.12.21`][openclaw-context]. From `v2026.12.18` to `v2026.12.21`, the host's
+`src/context-engine` diff contains only `registry.logical-turn-resources.test.ts`.
+The host runtime implementation is identical across those tags.
+
+Keep the existing `modelGuidance` wording aligned with the Ani persona
+evaluation baseline. The plugin config schema excludes `runtimeContext`.
 
 The v1 registry implementation and tests in `f164efc` share code with the
 locally developed Hindsight Memory [contributor integration][hindsight-v1]
@@ -69,7 +73,7 @@ locally developed Hindsight Memory [contributor integration][hindsight-v1]
 Vectorize integration. This repository retains the Vectorize notice in
 [LICENSE](LICENSE) alongside the shared code.
 
-[openclaw-context]: https://github.com/openclaw/openclaw/tree/1cb84450d50ab14ed2bc8cdb3833eebf3a4d0da9/src/context-engine
+[openclaw-context]: https://github.com/openclaw/openclaw/tree/65b513ad40242d1357f02104f3d2a30d1681f6d6/src/context-engine
 [hindsight-v1]: https://github.com/ani6439walc/openclaw-plugin-hindsight-memory/commit/11098ae
 
 ## Local verification
