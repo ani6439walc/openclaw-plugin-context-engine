@@ -1,77 +1,35 @@
-# Unified Context Engine contributor guide
+# Unified Context Engine - Agent Guide
 
-Context Engine assembles temporary context for the current user turn and offers
-opt-in selective compaction. The [README](README.md) covers installation,
-configuration, and the turn lifecycle.
+Human overview, config & LCM rationale: [README](README.md). Keep this file scoped to code invariants & boundaries; !duplicate README prose.
 
-## Source and runtime boundaries
+## Modules & invariants
 
-- `src/index.ts` registers the engine and lifecycle hooks. `src/config.ts`
-  reads live settings. Keep its defaults and bounds aligned with the
-  [manifest](openclaw.plugin.json) and README.
-- `src/registry.ts` implements `TurnContextRegistryV1` at
-  `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. Keep the
-  interface and registration behavior compatible with both contributor plugins.
-  Each ID keeps a stack of active registrations. Disposal removes only its
-  own registration and restores the previous active contributor if it removed
-  the top entry. The attempt ledger lets prompt hooks yield after an engine attempt.
-- `src/engine.ts`, `src/run-context-capture.ts`, and `src/envelope.ts` handle
-  concurrent contributor dispatch, run identity, the turn-only envelope, and
-  durable advancement receipts. Keep envelopes out of the canonical transcript
-  and persisted `modelPromptProjection`.
-- `src/model-guidance.ts` builds the opt-in guidance.
-  `UnifiedContextEngine.assemble()` wraps contributor assembly and adds the guidance
-  as notes, a separate message, if it passed the budget check in `reserve()`. In
-  `assembleContributors()`, a return before `reserve()` therefore adds no notes,
-  and a return after it needs no extra handling. A field on the message marks these
-  notes. Do not recognize them by their text, which a contributor can also produce.
-  Each model request may carry at most one copy. The host splits off the current
-  turn by the `idempotencyKey` of its user message, passes only what precedes it,
-  and adds the rest back unseen. Use the same key to place notes, and add none if the
-  boundary is unclear. Call `TurnLifecycle.turn()` on every assembly, also with
-  guidance off, because it records the keys that were there when the turn started.
-  `turnStart()` holds the whole decision and is a list of the cases that are proven.
-  Everything else returns `undefined`, and the turn goes without notes. Each case needs
-  data that the host stored with a message or this plugin's record of the turn. Do not
-  add one that rests on a text, on a failed match or on missing data. A run ID says who
-  wrote a message, not when: only model replies of another run mark older history, not
-  notices or tool results. Do not use `runtimeContext.currentMessageId`. It can name the
-  message that the current one replies to, and nothing passed to the engine tells which.
-  Hooks and the engine can belong to different registrations, as in
-  `openclaw agent --local`, so the run ID can be missing. Derive the guidance from the
-  parameters of the current call and never store it in the contributor memo. Do
-  not move it to `systemPromptAddition`: the host saves it in the transcript as
-  `openclaw.system-prompt`. `params.runtimeContext` also holds config, owner and
-  auth data, so read named fields only. The README lists the decision for each
-  assembly path. Update it with the code.
-- `src/compaction-engine.ts` coordinates transcript reads, candidate selection,
-  Decision scoring, projection, and anchor state in the `src/compaction-*.ts`
-  modules. The host handles compaction by default. Enabling
-  `compaction.enabled` requires a plugin reload only if it was disabled at
-  registration, so the reload can create the store and compactor. If it was
-  enabled at registration, disabling and re-enabling it live reuses the
-  existing compactor. `info.ownsCompaction` reads the current flag whenever a
-  compactor exists. If selective compaction cannot converge, the engine
-  delegates to the host unless `fallbackToRuntime` is disabled.
+- `src/index.ts`, `src/config.ts`: plugin entry + live config reader. Keep defaults/bounds synced w/ [manifest](openclaw.plugin.json) & README. Config schema excludes `runtimeContext`.
+- `src/registry.ts`: `TurnContextRegistryV1` at `globalThis[Symbol.for("openclaw.turnContextContributors.v1")]`. Per-ID stack; dispose removes own entry only & restores next entry if top removed. Attempt ledger lets legacy prompt hooks yield after engine attempt.
+- `src/engine.ts`, `src/run-context-capture.ts`, `src/envelope.ts`: concurrent contributor fan-out, run identity, ephemeral `<openclaw_turn_context version="1">` envelope, durable `turn-advancement` receipts (SHA-256 key -> bool). Never persist envelopes to canonical transcript or `modelPromptProjection`.
+- `src/model-guidance.ts` + `UnifiedContextEngine.assemble()`:
+  - Notes wrap `assembleContributors()`; added as separate user msg only if `reserve()` passes budget. Return before `reserve()` => 0 notes.
+  - Detect notes by `contextEngineNotes` field (`isNotesMessage`), !text. Max 1 copy per request.
+  - Always call `TurnLifecycle.turn()` even when guidance off (records turn-start keys).
+  - `turnStart()` lists proven cases only; unknown => `undefined` (0 notes). Never rely on text, failed match, missing data, or `runtimeContext.currentMessageId`. Only model replies of another run (`provider != "openclaw"`, valid `runId`) mark older history; !notices/toolResults.
+  - Derive guidance per call from current model; never memoize w/ contributor output; never move to `systemPromptAddition` (host persists as `openclaw.system-prompt`). Read named fields of `params.runtimeContext` only.
+  - Keep `GUIDANCE` wording aligned w/ Ani persona eval baseline. Update README path table on behavior change.
+- `src/compaction-engine.ts`, `src/compaction-*.ts`:
+  - Host compacts by default. Enabling `compaction.enabled` needs reload only if disabled at registration (creates store/compactor); once created, live toggle works & `info.ownsCompaction` reads live flag.
+  - Pipeline: `jev-selective` (Decision API, capped at `min(256, maxBatches*maxQuestionsPerBatch)`) -> `jev-deterministic-fallback` (on Decision missing/error/timeout/non-convergence: keep conversation text, protected tail & toolCall args verbatim; O(N) oldest-first scan over all strictly-shrinking `toolResult`s outside protected tail within 56 KiB durable limit w/ chunked async yields so host `abortSignal` timers can fire mid-fallback, verified once via `count()`) -> `delegateCompactionToRuntime` w/ `FALLBACK_COMPACTION_INSTRUCTIONS` (unless `fallbackToRuntime:false`; appends to caller `customInstructions`, idempotent). Paired Decision & result-only fallback use separate positive-savings upper bounds; `compact()` reserves `max(raw, augmented)` tokens on native compaction summaries without double-counting. Always rethrow `abortSignal` before degrading/falling back.
+  - `appendCompactionSummaryRecallHint()` in `src/compaction-projection.ts` (called in `UnifiedContextEngine.assemble()` after `projectCompactedMessages()` when `config.enabled & !lifecycle.disposed`):
+    - Target: `role==="compactionSummary" & typeof summary==="string"` only (!`branchSummary`).
+    - Gate: `sessionKey & availableTools?.has("sessions_history")` (fail-closed; no permission => unchanged ref).
+    - Idempotent: skip if `summary.includes(COMPACTION_RECALL_HINT_MARKER)`.
+    - Ephemeral & zero-transcript-mutation: shallow-copy array/msg only; never mutate inputs or persist to transcript.
+    - Cache & guidance boundary: hint is deterministic per `sessionKey` (no timestamps/turn IDs), stays on `compactionSummary.summary` (!`systemPromptAddition`), preserves msg indices & `turnStart()` / `modelGuidance` placement; 0 summaries => unchanged ref.
+- LCM boundaries: reuse OpenClaw native SQLite transcript + built-in `sessions_history` + Hindsight/QMD. !2nd SQLite, !recursive DAG summary tree, !extra tool schemas (`lcm_grep`/`lcm_expand`), !core patches.
 
 ## Upstream tracking & provenance
 
-This is an original standalone plugin with no upstream plugin fork. On OpenClaw
-upgrades, check the host's ContextEngine SDK, including
-`delegateCompactionToRuntime`, transcript fencing and atomic turn advancement,
-and `api.runtime.state.openKeyedStoreV2`. The package compatibility pins and
-local verification target [OpenClaw `2026.12.21`][openclaw-context]. From `v2026.12.18` to `v2026.12.21`, the host's
-`src/context-engine` diff contains only `registry.logical-turn-resources.test.ts`.
-The host runtime implementation is identical across those tags.
+Standalone original plugin (!upstream fork). Target: [OpenClaw `2026.12.21`][openclaw-context] (`65b513a`; `v2026.12.18`..`v2026.12.21` host `src/context-engine` diff = `registry.logical-turn-resources.test.ts` only). On upgrades check `ContextEngine` SDK, `delegateCompactionToRuntime`, transcript fencing, atomic turn advancement, `openKeyedStoreV2`.
 
-Keep the existing `modelGuidance` wording aligned with the Ani persona
-evaluation baseline. The plugin config schema excludes `runtimeContext`.
-
-The v1 registry implementation and tests in `f164efc` share code with the
-locally developed Hindsight Memory [contributor integration][hindsight-v1]
-(`11098ae`). That contributor was added after Hindsight Memory imported the
-Vectorize integration. This repository retains the Vectorize notice in
-[LICENSE](LICENSE) alongside the shared code.
+v1 registry (`f164efc`) shares code w/ Hindsight Memory [contributor integration][hindsight-v1] (`11098ae`); retain Vectorize notice in [LICENSE](LICENSE).
 
 [openclaw-context]: https://github.com/openclaw/openclaw/tree/65b513ad40242d1357f02104f3d2a30d1681f6d6/src/context-engine
 [hindsight-v1]: https://github.com/ani6439walc/openclaw-plugin-hindsight-memory/commit/11098ae
@@ -80,11 +38,11 @@ Vectorize integration. This repository retains the Vectorize notice in
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm exec prettier --check .
 pnpm run typecheck
-pnpm test
+pnpm test -- --maxWorkers=1 --no-file-parallelism
 pnpm run build
 pnpm run test:plugin-loader
 pnpm run test:compaction-loader
-pnpm exec prettier --check .
 pnpm pack --dry-run
 ```

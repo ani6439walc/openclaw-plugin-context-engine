@@ -737,3 +737,160 @@ it("omits an oversized atomic-only result without adding an empty envelope", asy
   capture();
   expect((await engine.assemble({ ...params, tokenBudget: 600 })).messages).toEqual([]);
 });
+
+it("attaches an idempotent ephemeral recall hint to compactionSummary only with sessions_history permission", async () => {
+  const { engine, capture } = setup({
+    modelGuidance: { enabled: true },
+  });
+  capture("r1", { trigger: "user" });
+  const summaryMsg = Object.freeze({
+    role: "compactionSummary",
+    summary: "## Goal\nEarlier context summary.",
+    tokensBefore: 8000,
+    timestamp: 10,
+  });
+  const priorReply = {
+    role: "assistant",
+    provider: "bifrost",
+    content: [{ type: "text", text: "previous answer" }],
+    stopReason: "stop",
+    timestamp: 11,
+    __openclaw: { runId: "r0" },
+  };
+  const inputMessages = [summaryMsg, priorReply] as unknown as Parameters<
+    typeof engine.assemble
+  >[0]["messages"];
+
+  // Without sessions_history permission: untouched; estimatedTokens still counts summary text.
+  let withoutHintTokens = 0;
+  for (const availableTools of [undefined, new Set(["read"])]) {
+    const res = await engine.assemble({
+      ...params,
+      messages: inputMessages,
+      availableTools,
+    });
+    expect(res.messages[0]).toBe(summaryMsg);
+    expect(res.estimatedTokens).toBeGreaterThanOrEqual(Math.ceil(summaryMsg.summary.length / 4));
+    withoutHintTokens = res.estimatedTokens;
+  }
+
+  // With sessions_history permission: ephemeral hint added, input unmutated, estimatedTokens
+  // reflects the appended recall hint delta, and modelGuidance placement is unaffected.
+  const tools = new Set(["read", "sessions_history"]);
+  const withHintNoGuidance = await engine.assemble({
+    ...params,
+    messages: inputMessages,
+    availableTools: tools,
+  });
+  expect(withHintNoGuidance.estimatedTokens).toBeGreaterThan(withoutHintTokens);
+  const first = await engine.assemble({
+    ...params,
+    model: "grok-4.7",
+    runtimeSettings: { model: { provider: "bifrost" } } as Parameters<
+      typeof engine.assemble
+    >[0]["runtimeSettings"],
+    messages: inputMessages,
+    availableTools: tools,
+  });
+  expect(first.systemPromptAddition).toBeUndefined();
+  expect(first.messages).toHaveLength(3);
+  expect(first.messages[0]).not.toBe(summaryMsg);
+  const annotated = first.messages[0] as unknown as { summary: string };
+  expect(annotated.summary).toContain("## Goal\nEarlier context summary.");
+  expect(annotated.summary).toContain("sessions_history");
+  expect(annotated.summary).toContain(`sessionKey=${JSON.stringify(identity.sessionKey)}`);
+  expect(annotated.summary).toContain("conversationOnly:true");
+  expect(annotated.summary).toContain('view:"exec"|"files"');
+  expect(annotated.summary).toContain("cursor:olderCursor");
+  expect(annotated.summary).toContain("maxChars<=64000");
+  expect(summaryMsg.summary).toBe("## Goal\nEarlier context summary.");
+  // modelGuidance remains a separate trailing user message.
+  expect(first.messages[2]).toMatchObject({ role: "user" });
+  expect(JSON.stringify(first.messages[2])).toContain("<model_guidance>");
+
+  // Replaying already-annotated messages is idempotent (no duplicate hint stacking).
+  const replayed = await engine.assemble({
+    ...params,
+    prompt: undefined,
+    model: "grok-4.7",
+    runtimeSettings: { model: { provider: "bifrost" } } as Parameters<
+      typeof engine.assemble
+    >[0]["runtimeSettings"],
+    messages: first.messages,
+    availableTools: tools,
+  });
+  expect(replayed.messages[0]).toEqual(first.messages[0]);
+  expect(
+    (
+      (replayed.messages[0] as unknown as { summary: string }).summary.match(
+        /\[Compacted history:/g,
+      ) ?? []
+    ).length,
+  ).toBe(1);
+});
+
+it("applies compactionSummary recall hint alongside selective tool-result compaction without interference", async () => {
+  const compactionState = {
+    version: 1,
+    sessionId: "s",
+    revision: 1,
+    updatedAtMs: 1,
+    boundaryEntryId: "e2",
+    prunedToolCalls: {},
+    prunedToolResults: {
+      c1: { entryId: "e1", toolName: "read", originalChars: 2000, prunedAtMs: 1 },
+    },
+  };
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: (opts: { namespace: string }) => ({
+          lookup: async () => (opts.namespace === "compaction-state" ? compactionState : undefined),
+          register: async () => {},
+          registerIfAbsent: async () => true,
+          delete: async () => {},
+        }),
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: { compaction: { enabled: true } },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: vi.fn(),
+    lifecycle: { onDispose: vi.fn() },
+    agent: { events: { registerAgentEventSubscription: vi.fn() } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+
+  const summaryMsg = {
+    role: "compactionSummary",
+    summary: "Earlier summary.",
+    tokensBefore: 5000,
+    timestamp: 1,
+  };
+  const toolResult = {
+    role: "toolResult",
+    toolName: "read",
+    toolCallId: "c1",
+    content: [{ type: "text", text: "X".repeat(2000) }],
+    timestamp: 2,
+    isError: false,
+  };
+  const res = await engine.assemble({
+    ...params,
+    messages: [summaryMsg, toolResult] as unknown as Parameters<
+      typeof engine.assemble
+    >[0]["messages"],
+    availableTools: new Set(["sessions_history"]),
+  });
+  expect((res.messages[0] as unknown as { summary: string }).summary).toContain(
+    "[Compacted history:",
+  );
+  expect(JSON.stringify(res.messages[1])).toContain("[Compacted tool result: read; 2000 chars ->");
+  expect(JSON.stringify(res.messages[1])).toContain("includeTools=true, limit=1");
+  expect(summaryMsg.summary).toBe("Earlier summary.");
+  expect(toolResult.content[0].text).toBe("X".repeat(2000));
+});

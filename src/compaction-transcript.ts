@@ -89,11 +89,13 @@ export function reconstructWindow(events: readonly unknown[]) {
     )
       messages.push({ entryId: e.id as string, message: e.message as AgentMessage });
   }
-  const compactionSummaryTokens =
+  const compactionSummary =
     boundary?.type === "compaction" && typeof boundary.summary === "string"
-      ? Math.ceil(boundary.summary.length / 4)
-      : 0;
-  return { messages, compactionSummaryTokens };
+      ? boundary.summary
+      : undefined;
+  const compactionSummaryTokens =
+    compactionSummary !== undefined ? Math.ceil(compactionSummary.length / 4) : 0;
+  return { messages, compactionSummary, compactionSummaryTokens };
 }
 export async function readWindow(
   params: Parameters<typeof loadTranscriptEvents>[0],

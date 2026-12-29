@@ -42,13 +42,17 @@ export interface Candidate {
   kind: "toolCall" | "toolResult" | "pair";
   call?: PrunedAnchorRecord;
   result?: PrunedAnchorRecord;
+  resultOrder?: number;
   preview: string;
   chars: number;
 }
 function preview(s: string, max: number) {
   if (s.length <= max) return s;
-  const tail = Math.floor(max / 3);
-  return s.slice(0, max - tail - 1) + "…" + s.slice(-tail);
+  if (max <= 3) return s.slice(0, max);
+  const tail = Math.floor((max - 3) / 3);
+  return tail > 0
+    ? s.slice(0, max - tail - 3) + "..." + s.slice(-tail)
+    : s.slice(0, max - 3) + "...";
 }
 export function candidates(
   older: ActiveMessage[],
@@ -56,6 +60,7 @@ export function candidates(
   cfg: CompactionConfig,
   now: number,
   fingerprintCache?: FingerprintCache,
+  limit = Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch),
 ) {
   const units = new Map<string, Candidate>();
   function add(
@@ -66,6 +71,7 @@ export function candidates(
     body: string,
     message: Fields,
     block?: Fields,
+    order?: number,
   ) {
     if (body.length < cfg.minCandidateChars || !entryId || !id.trim()) return;
     const unit =
@@ -84,6 +90,7 @@ export function candidates(
       prunedAtMs: now,
       replayFingerprint: replayFingerprint(message, block, fingerprintCache),
     };
+    if (side === "result" && order !== undefined) unit.resultOrder = order;
     unit.chars += body.length;
     unit.preview = preview(
       [unit.preview, preview(body, cfg.previewChars)].filter(Boolean).join("\n"),
@@ -92,14 +99,14 @@ export function candidates(
     if (unit.call && unit.result) unit.kind = "pair";
     units.set(id, unit);
   }
-  for (const { entryId, message } of older) {
+  for (const [order, { entryId, message }] of older.entries()) {
     const m = message as unknown as Fields;
     if (
       (m.role === "toolResult" || m.role === "tool") &&
       typeof m.toolCallId === "string" &&
       !Object.hasOwn(state.prunedToolResults, m.toolCallId)
     )
-      add("result", m.toolCallId, entryId, m.toolName, visibleText(m.content), m);
+      add("result", m.toolCallId, entryId, m.toolName, visibleText(m.content), m, undefined, order);
     if (
       !cfg.pruneToolCallArgs ||
       m.role !== "assistant" ||
@@ -113,9 +120,8 @@ export function candidates(
       add("call", b.id, entryId, b.name, JSON.stringify(b[argsField(b)]) ?? "", m, b);
     }
   }
-  return [...units.values()]
-    .sort((a, b) => b.chars - a.chars)
-    .slice(0, Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch));
+  const sorted = [...units.values()].sort((a, b) => b.chars - a.chars);
+  return Number.isFinite(limit) ? sorted.slice(0, Math.max(0, limit)) : sorted;
 }
 export function recentContext(messages: AgentMessage[], limit: number) {
   const parts: string[] = [];

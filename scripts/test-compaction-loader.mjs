@@ -415,15 +415,15 @@ try {
   writeFileSync(env.FIXTURE_UNAVAILABLE, "1");
   phase = "FALLBACK";
   step = 0;
-  const beforeFallbackSummaries = summaryRequestsObserved;
   const fallback = await compact();
   assert.ok(fallback.compacted, JSON.stringify(fallback));
-  assert.ok(
-    summaryRequestsObserved > beforeFallbackSummaries,
-    "expected native checkpoint summary request during FALLBACK",
+  assert.equal(
+    fallback.result?.details?.mode,
+    "jev-deterministic-fallback",
+    "expected deterministic degradation when Decision API is unavailable and bulky tool results remain",
   );
   assert.ok(events().some((e) => e.type === "decision" && e.unavailable));
-  assert.equal(states().length, 0);
+  assert.equal(states().length, 1);
   rmSync(env.FIXTURE_UNAVAILABLE);
   const decisionCount = () => events().filter((e) => e.type === "decision").length;
   const textKey = key + "-text";
@@ -438,11 +438,29 @@ try {
     "expected native checkpoint summary request during text fallback",
   );
   assert.equal(decisionCount(), beforeText);
+  const [postFallback] = await turn("POSTFALLBACK", "verify recall hint", textKey);
+  const postFallbackWire = JSON.stringify(postFallback);
+  assert.match(postFallbackWire, /\[Compacted history:/);
+  assert.ok(postFallbackWire.includes(textKey), "recall hint must include current sessionKey");
+  assert.match(postFallbackWire, /conversationOnly:true/);
+  assert.match(postFallbackWire, /maxChars<=64000/);
+  const textSession = JSON.parse(
+    rows(
+      join(state, "agents/main/agent/openclaw-agent.sqlite"),
+      "SELECT entry_json FROM session_nodes WHERE session_key=?",
+      textKey,
+    )[0].entry_json,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(transcript(textSession.sessionId)),
+    /\[Compacted history:/,
+    "recall hint must remain ephemeral and never be persisted in the canonical transcript",
+  );
   const byteKey = key + "-bytes";
   await turn("BYTES", "", byteKey);
   await turn("BYTESTAIL", "recent ".repeat(2000), byteKey);
   assert.equal((await compact(byteKey)).result?.details?.mode, "jev-selective");
-  assert.equal(states().length, 1);
+  assert.equal(states().length, 2);
   // Cold-restart control without maxActiveTranscriptBytes: older retained tool output is still sent.
   gateway.kill("SIGTERM");
   await exit;
@@ -462,7 +480,10 @@ try {
   const boundedWire = JSON.stringify(bounded);
   assert.ok(!/KEEP-RESULT/.test(boundedWire), "maxActiveTranscriptBytes must trim older history");
   assert.match(boundedWire, /PHASE-BOUNDED/);
-  // A follow-up manual compact falls back to native runtime compaction and clears saved state.
+  // First post-cap manual compact degrades deterministically on remaining bulky tool results;
+  // a follow-up manual compact falls back to native runtime compaction and clears saved state.
+  const byteDegraded = await compact(byteKey);
+  assert.equal(byteDegraded.result?.details?.mode, "jev-deterministic-fallback");
   const beforeByteSummaries = summaryRequestsObserved;
   const byteFallback = await compact(byteKey);
   assert.ok(byteFallback.compacted);
@@ -470,7 +491,7 @@ try {
     summaryRequestsObserved > beforeByteSummaries,
     "expected native checkpoint summary request during post-cap compact",
   );
-  assert.equal(states().length, 0);
+  assert.equal(states().length, 1);
   console.log(
     JSON.stringify({
       modelCalls: one.length,

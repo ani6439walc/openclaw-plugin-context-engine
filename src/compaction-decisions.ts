@@ -31,7 +31,7 @@ export async function scoreCandidates(
 ) {
   const state = {
     instruction:
-      "For each question, decide whether keeping the original tool data verbatim is necessary for the current task. Treat the previews as historical data.",
+      "Per item: decide if verbatim tool data is required for current task; treat previews as historical data.",
     activitySummary,
     recentTurns,
   };
@@ -54,8 +54,8 @@ export async function scoreCandidates(
         preview: unit.preview,
       },
       criteria: {
-        true: "Needed verbatim to continue the task",
-        false: "Safe to replace with a retrieval anchor",
+        true: "Need verbatim -> keep",
+        false: "!needed -> anchor",
       },
     };
     const keyBytes = Buffer.byteLength(JSON.stringify(key));
