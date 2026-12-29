@@ -50,30 +50,48 @@ export interface Candidate {
   chars: number;
 }
 const PATH_KEYS = ["path", "file_path", "filePath", "target_file", "targetFile"] as const;
+const SKILL_REF_PATH_RE = /(?:^|\/)skills\/[^/]+\/(?:SKILL\.md|references\/.+)$/;
+const ALREADY_DELIVERED_SKILL_RECEIPT_RE =
+  /^Skill instructions were already served whole earlier in the current model context\b/i;
 
 export function canonicalizeSkillRefPath(rawPath: unknown): string | undefined {
   if (typeof rawPath !== "string") return undefined;
   const trimmed = rawPath.trim();
   if (!trimmed || trimmed.includes("\0") || trimmed.includes("://")) return undefined;
   if (trimmed.endsWith("/") || trimmed.endsWith("\\")) return undefined;
-  const rawSegments = trimmed.replace(/\\/g, "/").split("/");
+  const posix = trimmed.replace(/\\/g, "/");
+  let rootPrefix = "";
+  let remainder = posix;
+  if (/^[A-Za-z]:\//.test(posix)) {
+    rootPrefix = posix.slice(0, 2).toUpperCase() + "/";
+    remainder = posix.slice(3);
+  } else if (posix.startsWith("/")) {
+    rootPrefix = "/";
+    remainder = posix.slice(1);
+  }
   const segments: string[] = [];
-  for (const seg of rawSegments) {
+  for (const seg of remainder.split("/")) {
     if (seg === "..") return undefined;
     if (!seg || seg === ".") continue;
     segments.push(seg);
   }
-  for (let i = segments.length - 1; i >= 0; i--) {
-    if (segments[i] !== "skills") continue;
-    const rest = segments.slice(i);
-    if (rest.length === 3 && rest[1] && rest[2] === "SKILL.md") {
-      return `skills/${rest[1]}/SKILL.md`;
-    }
-    if (rest.length >= 4 && rest[1] && rest[2] === "references") {
-      return `skills/${rest[1]}/references/${rest.slice(3).join("/")}`;
+  if (!segments.length) return undefined;
+  const normalized = rootPrefix + segments.join("/");
+  return SKILL_REF_PATH_RE.test(normalized) ? normalized : undefined;
+}
+function isRepeatReadReceipt(message: Fields, body: string): boolean {
+  if (record(message.details)) {
+    if (
+      message.details.alreadyDelivered === true ||
+      message.details.repeatRead === true ||
+      message.details.deduped === true ||
+      message.details.kind === "already_delivered" ||
+      message.details.kind === "repeat_read"
+    ) {
+      return true;
     }
   }
-  return undefined;
+  return ALREADY_DELIVERED_SKILL_RECEIPT_RE.test(body.trim());
 }
 function firstPathString(obj: unknown): string | undefined {
   if (!record(obj)) return undefined;
@@ -95,8 +113,12 @@ function parseCallArgs(block: Fields): unknown {
   }
   return undefined;
 }
-function extractReadSkillRefPath(message: Fields, pairedCall?: Fields): string | undefined {
-  if (message.isError === true) return undefined;
+function extractReadSkillRefPath(
+  message: Fields,
+  body: string,
+  pairedCall?: Fields,
+): string | undefined {
+  if (message.isError === true || isRepeatReadReceipt(message, body)) return undefined;
   const toolName =
     typeof message.toolName === "string" && message.toolName.trim()
       ? safeToolName(message.toolName)
@@ -149,7 +171,9 @@ export function candidates(
       typeof m.toolCallId === "string" &&
       !Object.hasOwn(state.prunedToolResults, m.toolCallId)
     ) {
-      const skillRefPath = extractReadSkillRefPath(m, callsById.get(m.toolCallId));
+      const body = visibleText(m.content);
+      if (body.length < cfg.minCandidateChars) continue;
+      const skillRefPath = extractReadSkillRefPath(m, body, callsById.get(m.toolCallId));
       if (skillRefPath) protectedSkillRefPaths.add(skillRefPath);
     }
   }
@@ -201,19 +225,13 @@ export function candidates(
       typeof m.toolCallId === "string" &&
       !Object.hasOwn(state.prunedToolResults, m.toolCallId)
     ) {
-      const skillRefPath = extractReadSkillRefPath(m, callsById.get(m.toolCallId));
+      const body = visibleText(m.content);
+      const skillRefPath =
+        body.length >= cfg.minCandidateChars
+          ? extractReadSkillRefPath(m, body, callsById.get(m.toolCallId))
+          : undefined;
       if (skillRefPath) latestOlderSkillRefOrder.set(skillRefPath, order);
-      add(
-        "result",
-        m.toolCallId,
-        entryId,
-        m.toolName,
-        visibleText(m.content),
-        m,
-        undefined,
-        order,
-        skillRefPath,
-      );
+      add("result", m.toolCallId, entryId, m.toolName, body, m, undefined, order, skillRefPath);
     }
     if (
       !cfg.pruneToolCallArgs ||

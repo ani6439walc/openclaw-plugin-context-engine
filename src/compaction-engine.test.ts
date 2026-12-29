@@ -854,7 +854,7 @@ it("includes BT-L1 skill/reference scoring guidance and per-item path metadata i
             type: "toolCall",
             id: "dup-new",
             name: "read",
-            arguments: { file_path: "/home/wei/.openclaw/workspace/skills/alpha/SKILL.md" },
+            arguments: { file_path: "./skills//alpha/./SKILL.md" },
           },
           {
             type: "toolCall",
@@ -961,7 +961,7 @@ it("defers latest-1 skill/reference reads after general outputs and older duplic
   // Chronological order (oldest -> newest):
   // 0: skill-a-old (older duplicate of skills/alpha/SKILL.md -> normal tier)
   // 1: skill-ref-latest (latest of skills/beta/references/guide.md -> deferred tier)
-  // 2: skill-a-latest (latest of skills/alpha/SKILL.md via absolute path -> deferred tier)
+  // 2: skill-a-latest (latest of skills/alpha/SKILL.md via normalized relative path -> deferred tier)
   // 3: gen-exec (general exec output -> normal tier)
   // 4: gen-read (general non-skill read -> normal tier)
   const transcript = [
@@ -973,13 +973,7 @@ it("defers latest-1 skill/reference reads after general outputs and older duplic
       { target_file: "skills/beta/references/guide.md" },
       "B",
     ),
-    ...makePair(
-      2,
-      "skill-a-latest",
-      "read",
-      { file_path: "/home/wei/.openclaw/workspace/skills/alpha/SKILL.md" },
-      "C",
-    ),
+    ...makePair(2, "skill-a-latest", "read", { file_path: "./skills//alpha/SKILL.md" }, "C"),
     ...makePair(3, "gen-exec", "exec", { command: "journalctl -n 200" }, "D"),
     ...makePair(4, "gen-read", "read", { path: "src/index.ts" }, "E"),
     { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
@@ -1078,7 +1072,7 @@ it("treats older skill read as duplicate when a newer read of the same path is i
             type: "toolCall",
             id: "fresh-skill",
             name: "read",
-            arguments: { path: "/abs/workspace/skills/gamma/SKILL.md" },
+            arguments: { path: "./skills/gamma/SKILL.md" },
           },
         ],
       },
@@ -1114,16 +1108,26 @@ it("canonicalizes skill/reference paths safely and avoids false positives on tra
   expect(canonicalizeSkillRefPath("skills/foo/SKILL.md")).toBe("skills/foo/SKILL.md");
   expect(canonicalizeSkillRefPath("./skills//foo/./SKILL.md")).toBe("skills/foo/SKILL.md");
   expect(canonicalizeSkillRefPath("/home/wei/.openclaw/workspace/skills/foo/SKILL.md")).toBe(
-    "skills/foo/SKILL.md",
+    "/home/wei/.openclaw/workspace/skills/foo/SKILL.md",
   );
   expect(canonicalizeSkillRefPath("C:\\work\\skills\\foo\\references\\sub\\doc.md")).toBe(
-    "skills/foo/references/sub/doc.md",
+    "C:/work/skills/foo/references/sub/doc.md",
   );
   expect(canonicalizeSkillRefPath("skills/foo/references/skills/notes.md")).toBe(
     "skills/foo/references/skills/notes.md",
   );
   expect(canonicalizeSkillRefPath("/tmp/skills/outer/skills/inner/SKILL.md")).toBe(
-    "skills/inner/SKILL.md",
+    "/tmp/skills/outer/skills/inner/SKILL.md",
+  );
+  // Root-aware full-path keys MUST NOT collide across different roots or nested skill references.
+  expect(canonicalizeSkillRefPath("/workspace/skills/alpha/SKILL.md")).not.toBe(
+    canonicalizeSkillRefPath("/other/skills/alpha/SKILL.md"),
+  );
+  expect(canonicalizeSkillRefPath("skills/alpha/references/skills/beta/SKILL.md")).not.toBe(
+    canonicalizeSkillRefPath("skills/beta/SKILL.md"),
+  );
+  expect(canonicalizeSkillRefPath("/workspace/skills/alpha/SKILL.md")).not.toBe(
+    canonicalizeSkillRefPath("skills/alpha/SKILL.md"),
   );
 
   // Reject traversal, non-matching paths, directories, URLs, NUL bytes, non-strings.
@@ -1266,4 +1270,342 @@ it("canonicalizes skill/reference paths safely and avoids false positives on tra
     "trav",
   ]);
   expect(db.get("sid")!.prunedToolResults["meta-only-skill"]).toBeUndefined();
+});
+
+it("does not let repeat-read receipts in older window or protected tail supersede a full skill read", async () => {
+  const receiptText =
+    "Skill instructions were already served whole earlier in the current model context. Reuse that content; the full document will be served again if compaction removes it.";
+
+  // Case 1: repeat-read receipt appears in the OLDER window after the full read.
+  const olderReceiptTranscript = [
+    {
+      id: "c0",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 1,
+        content: [
+          {
+            type: "toolCall",
+            id: "full-skill",
+            name: "read",
+            arguments: { path: "/workspace/skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "older-receipt",
+            name: "read",
+            arguments: { path: "/workspace/skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "gen-log",
+            name: "exec",
+            arguments: { command: "cat build.log" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "full-skill",
+        timestamp: 2,
+        toolName: "read",
+        content: [{ type: "text", text: "S".repeat(3200) }],
+      },
+    },
+    {
+      id: "r1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "older-receipt",
+        timestamp: 3,
+        toolName: "read",
+        details: { kind: "text", content: receiptText },
+        content: [{ type: "text", text: receiptText }],
+      },
+    },
+    {
+      id: "r2",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "gen-log",
+        timestamp: 4,
+        toolName: "exec",
+        content: [{ type: "text", text: "L".repeat(3200) }],
+      },
+    },
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(olderReceiptTranscript);
+
+  // Even if minCandidateChars is lowered below receipt length, the receipt MUST NOT supersede full-skill.
+  const captured: DecisionBatch[] = [];
+  const decisionCase = setup({ ...cfg, minCandidateChars: 100, minReclaimedTokens: 600 });
+  decisionCase.evaluate.mockImplementation(async (batch) => {
+    captured.push(batch);
+    return answers(batch, 0);
+  });
+  await decisionCase.engine.compact({ ...params, tokenBudget: 2600 });
+  const qInstructions = Object.values(captured[0].questions).map(
+    (q) => q.instructions as Record<string, unknown>,
+  );
+  expect(qInstructions).toContainEqual(
+    expect.objectContaining({
+      tool: "read",
+      path: "/workspace/skills/alpha/SKILL.md",
+      latestForPath: true,
+    }),
+  );
+
+  // In deterministic fallback (with minCandidateChars lowered to 100), older-receipt itself stays
+  // in the normal tier alongside gen-log, while full-skill stays deferred & verbatim.
+  const olderFallback = setup({ ...cfg, minCandidateChars: 100, minReclaimedTokens: 600 });
+  olderFallback.runtime.decisions = undefined;
+  const olderRes = await olderFallback.engine.compact({ ...params, tokenBudget: 2600 });
+  expect(olderRes.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(olderFallback.db.get("sid")!.prunedToolResults)).toEqual([
+    "older-receipt",
+    "gen-log",
+  ]);
+  expect(olderFallback.db.get("sid")!.prunedToolResults["full-skill"]).toBeUndefined();
+
+  // With default minCandidateChars (600), the 162-char receipt is below threshold and ignored,
+  // gen-log is compacted, and full-skill still stays deferred & verbatim.
+  const olderDefaultFallback = setup({ ...cfg, minReclaimedTokens: 600 });
+  olderDefaultFallback.runtime.decisions = undefined;
+  const olderDefaultRes = await olderDefaultFallback.engine.compact({
+    ...params,
+    tokenBudget: 2600,
+  });
+  expect(olderDefaultRes.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(olderDefaultFallback.db.get("sid")!.prunedToolResults)).toEqual(["gen-log"]);
+  expect(olderDefaultFallback.db.get("sid")!.prunedToolResults["full-skill"]).toBeUndefined();
+
+  // Case 2: repeat-read receipt appears in the PROTECTED TAIL.
+  const protectedReceiptTranscript = [
+    {
+      id: "c0",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 1,
+        content: [
+          {
+            type: "toolCall",
+            id: "full-skill",
+            name: "read",
+            arguments: { path: "/workspace/skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "gen-log",
+            name: "exec",
+            arguments: { command: "cat build.log" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "full-skill",
+        timestamp: 2,
+        toolName: "read",
+        content: [{ type: "text", text: "S".repeat(3200) }],
+      },
+    },
+    {
+      id: "r1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "gen-log",
+        timestamp: 3,
+        toolName: "exec",
+        content: [{ type: "text", text: "L".repeat(3200) }],
+      },
+    },
+    {
+      id: "c-tail",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 4,
+        content: [
+          {
+            type: "toolCall",
+            id: "tail-receipt",
+            name: "read",
+            arguments: { path: "/workspace/skills/alpha/SKILL.md" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r-tail",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "tail-receipt",
+        timestamp: 5,
+        toolName: "read",
+        details: { kind: "text", content: receiptText },
+        content: [{ type: "text", text: receiptText }],
+      },
+    },
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(protectedReceiptTranscript);
+
+  const tailFallback = setup({ ...cfg, minCandidateChars: 100, minReclaimedTokens: 600 });
+  tailFallback.runtime.decisions = undefined;
+  const tailRes = await tailFallback.engine.compact({ ...params, tokenBudget: 2600 });
+  expect(tailRes.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(tailFallback.db.get("sid")!.prunedToolResults)).toEqual(["gen-log"]);
+  expect(tailFallback.db.get("sid")!.prunedToolResults["full-skill"]).toBeUndefined();
+});
+
+it("keeps distinct root-aware full paths from colliding across roots or nested skill references", async () => {
+  const transcript = [
+    {
+      id: "c0",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 1,
+        content: [
+          {
+            type: "toolCall",
+            id: "root-a",
+            name: "read",
+            arguments: { path: "/workspace/skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "root-b",
+            name: "read",
+            arguments: { path: "/other/skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "nested-ref",
+            name: "read",
+            arguments: { path: "skills/alpha/references/skills/beta/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "direct-beta",
+            name: "read",
+            arguments: { path: "skills/beta/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "gen-0",
+            name: "exec",
+            arguments: { command: "cat log.txt" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "root-a",
+        timestamp: 2,
+        toolName: "read",
+        content: [{ type: "text", text: "A".repeat(3200) }],
+      },
+    },
+    {
+      id: "r1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "root-b",
+        timestamp: 3,
+        toolName: "read",
+        content: [{ type: "text", text: "B".repeat(3200) }],
+      },
+    },
+    {
+      id: "r2",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "nested-ref",
+        timestamp: 4,
+        toolName: "read",
+        content: [{ type: "text", text: "C".repeat(3200) }],
+      },
+    },
+    {
+      id: "r3",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "direct-beta",
+        timestamp: 5,
+        toolName: "read",
+        content: [{ type: "text", text: "D".repeat(3200) }],
+      },
+    },
+    {
+      id: "r4",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "gen-0",
+        timestamp: 6,
+        toolName: "exec",
+        content: [{ type: "text", text: "G".repeat(3200) }],
+      },
+    },
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(transcript);
+
+  // All 4 distinct skill/ref paths MUST report latestForPath: true in Decision batches.
+  const captured: DecisionBatch[] = [];
+  const decisionCase = setup({ ...cfg, minReclaimedTokens: 600 });
+  decisionCase.evaluate.mockImplementation(async (batch) => {
+    captured.push(batch);
+    return answers(batch, 0);
+  });
+  await decisionCase.engine.compact({ ...params, tokenBudget: 5600 });
+  const qInstructions = Object.values(captured[0].questions).map(
+    (q) => q.instructions as Record<string, unknown>,
+  );
+  for (const expectedPath of [
+    "/workspace/skills/alpha/SKILL.md",
+    "/other/skills/alpha/SKILL.md",
+    "skills/alpha/references/skills/beta/SKILL.md",
+    "skills/beta/SKILL.md",
+  ]) {
+    expect(qInstructions).toContainEqual(
+      expect.objectContaining({
+        tool: "read",
+        path: expectedPath,
+        latestForPath: true,
+      }),
+    );
+  }
+
+  // In deterministic fallback, gen-0 is compacted first while ALL 4 distinct skill/ref reads stay deferred.
+  const fb = setup({ ...cfg, minReclaimedTokens: 600 });
+  fb.runtime.decisions = undefined;
+  const fbRes = await fb.engine.compact({ ...params, tokenBudget: 5600 });
+  expect(fbRes.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(fb.db.get("sid")!.prunedToolResults)).toEqual(["gen-0"]);
 });
