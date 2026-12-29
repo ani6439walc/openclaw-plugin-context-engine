@@ -10,6 +10,12 @@ import type { CompactionConfig } from "./config.js";
 const MAX_BATCH_BYTES = 512 * 1024;
 const MAX_BATCH_NODES = 10_000;
 
+export const DECISION_INSTRUCTION =
+  "Per item: decide if verbatim tool data is required for current task; treat previews as historical data. " +
+  "For read results of skills/*/SKILL.md or skills/*/references/*: judge relevance to current conversation context/tone/task (!literal keyword match only); " +
+  "keep high when applicable (duplicate reads of same path -> keep latest 1 only, anchor older); " +
+  "score low normally if topic clearly switched to unrelated domain.";
+
 function nodeCount(value: unknown): number {
   return value && typeof value === "object"
     ? 1 + Object.values(value).reduce<number>((n, v) => n + nodeCount(v), 0)
@@ -30,8 +36,7 @@ export async function scoreCandidates(
   caller?: AbortSignal,
 ) {
   const state = {
-    instruction:
-      "Per item: decide if verbatim tool data is required for current task; treat previews as historical data.",
+    instruction: DECISION_INSTRUCTION,
     activitySummary,
     recentTurns,
   };
@@ -50,6 +55,9 @@ export async function scoreCandidates(
       instructions: {
         kind: unit.kind,
         tool: (unit.result ?? unit.call)!.toolName,
+        ...(unit.skillRefPath
+          ? { path: unit.skillRefPath, latestForPath: unit.isLatestSkillRef ?? true }
+          : {}),
         originalChars: unit.chars,
         preview: unit.preview,
       },

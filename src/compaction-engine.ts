@@ -196,6 +196,7 @@ export class SelectiveCompactor {
       now,
       fingerprintCache,
       Infinity,
+      window.messages.slice(split),
     );
     if (!allUnits.length) return;
     const boundary = window.messages[split].entryId;
@@ -362,22 +363,30 @@ export class SelectiveCompactor {
     if (!canResultOnlyFit) return;
     // Safe deterministic degradation: preserve conversation text, protected tail, and tool-call
     // arguments; scan oldest-first over strictly shrinking tool results within the 56 KiB durable
-    // state limit in O(N) with chunked async yields so host timers can cancel mid-fallback.
+    // state limit (deferring only the latest 1 read per canonical skill/reference path after
+    // general outputs and older duplicate reads) in O(N) with chunked async yields so host timers
+    // can cancel mid-fallback.
     const resultOnlyUnits: Array<Candidate & { savedChars: number }> = allUnits
       .filter((u): u is Candidate & { result: NonNullable<Candidate["result"]> } => {
         if (!u.result) return false;
         return (resultSavingsChars.get(u.id) ?? 0) > 0;
       })
-      .sort(
-        (a, b) =>
+      .sort((a, b) => {
+        const aDeferred = a.isLatestSkillRef ? 1 : 0;
+        const bDeferred = b.isLatestSkillRef ? 1 : 0;
+        return (
+          aDeferred - bDeferred ||
           (a.resultOrder ?? Infinity) - (b.resultOrder ?? Infinity) ||
-          b.result.originalChars - a.result.originalChars,
-      )
+          b.result.originalChars - a.result.originalChars
+        );
+      })
       .map((u) => ({
         id: u.id,
         kind: "toolResult",
         result: u.result,
         resultOrder: u.resultOrder,
+        skillRefPath: u.skillRefPath,
+        isLatestSkillRef: u.isLatestSkillRef,
         preview: u.preview,
         chars: u.result.originalChars,
         savedChars: resultSavingsChars.get(u.id) ?? 0,
