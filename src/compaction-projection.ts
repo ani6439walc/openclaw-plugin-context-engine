@@ -155,10 +155,35 @@ function stub(kind: string, rec: PrunedAnchorRecord, ctx: Projection) {
   const hint =
     ctx.sessionKey &&
     (ctx.availableTools === undefined || ctx.availableTools.has("sessions_history"))
-      ? ` Retrieve via sessions_history(sessionKey=${JSON.stringify(ctx.sessionKey)}, sessionId=${JSON.stringify(ctx.sessionId)}, messageId=${JSON.stringify(rec.entryId)}, includeTools=true, limit=1)`
-      : "";
-  return `[Compacted ${kind}: ${rec.toolName}, ${rec.originalChars} chars omitted.${hint}]`;
+      ? ` -> sessions_history(sessionKey=${JSON.stringify(ctx.sessionKey)}, sessionId=${JSON.stringify(ctx.sessionId)}, messageId=${JSON.stringify(rec.entryId)}, includeTools=true, limit=1)`
+      : " omitted";
+  return `[Compacted ${kind}: ${rec.toolName}; ${rec.originalChars} chars${hint}]`;
 }
+export const COMPACTION_RECALL_HINT_MARKER = "[Compacted history:";
+
+export function formatCompactionRecallHint(sessionKey: string): string {
+  return `${COMPACTION_RECALL_HINT_MARKER} full transcript intact -> sessions_history(sessionKey=${JSON.stringify(sessionKey)}, conversationOnly:true | view:"exec"|"files", cursor:olderCursor, maxChars<=64000) for omitted text/cmds/files]`;
+}
+
+export function appendCompactionSummaryRecallHint(
+  messages: AgentMessage[],
+  ctx: Pick<Projection, "sessionKey" | "availableTools">,
+): AgentMessage[] {
+  if (!ctx.sessionKey || !ctx.availableTools?.has("sessions_history")) return messages;
+  let output = messages;
+  let hint: string | undefined;
+  for (const [i, original] of messages.entries()) {
+    const m = original as unknown as Fields;
+    if (m.role !== "compactionSummary" || typeof m.summary !== "string") continue;
+    if (m.summary.includes(COMPACTION_RECALL_HINT_MARKER)) continue;
+    hint ??= formatCompactionRecallHint(ctx.sessionKey);
+    const summary = m.summary.trim().length > 0 ? `${m.summary.trimEnd()}\n\n${hint}` : hint;
+    if (output === messages) output = [...messages];
+    output[i] = { ...m, summary } as unknown as AgentMessage;
+  }
+  return output;
+}
+
 export function projectCompactedMessages(
   messages: AgentMessage[],
   state: CompactionStateV1 | undefined,

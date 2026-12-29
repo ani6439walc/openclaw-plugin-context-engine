@@ -1,6 +1,10 @@
 import type { CompactionStore } from "./compaction-state.js";
 import type { SelectiveCompactor } from "./compaction-engine.js";
-import { projectCompactedMessages, isMidTurn } from "./compaction-projection.js";
+import {
+  appendCompactionSummaryRecallHint,
+  projectCompactedMessages,
+  isMidTurn,
+} from "./compaction-projection.js";
 import { createHash } from "node:crypto";
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { HarnessContextEngine as ContextEngine } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -318,9 +322,12 @@ export class UnifiedContextEngine implements ContextEngine {
         const messages = projectCompactedMessages(params.messages, state, params);
         return { messages, estimatedTokens: estimateTokens(messages) };
       }
-      const messages = projectCompactedMessages(
-        memo ? params.messages : stripEnvelopes(params.messages),
-        state,
+      const messages = appendCompactionSummaryRecallHint(
+        projectCompactedMessages(
+          memo ? params.messages : stripEnvelopes(params.messages),
+          state,
+          params,
+        ),
         params,
       );
       base = { messages, estimatedTokens: estimateTokens(messages) };

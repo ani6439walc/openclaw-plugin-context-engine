@@ -42,6 +42,7 @@ export interface Candidate {
   kind: "toolCall" | "toolResult" | "pair";
   call?: PrunedAnchorRecord;
   result?: PrunedAnchorRecord;
+  resultOrder?: number;
   preview: string;
   chars: number;
 }
@@ -66,6 +67,7 @@ export function candidates(
     body: string,
     message: Fields,
     block?: Fields,
+    order?: number,
   ) {
     if (body.length < cfg.minCandidateChars || !entryId || !id.trim()) return;
     const unit =
@@ -84,6 +86,7 @@ export function candidates(
       prunedAtMs: now,
       replayFingerprint: replayFingerprint(message, block, fingerprintCache),
     };
+    if (side === "result" && order !== undefined) unit.resultOrder = order;
     unit.chars += body.length;
     unit.preview = preview(
       [unit.preview, preview(body, cfg.previewChars)].filter(Boolean).join("\n"),
@@ -92,14 +95,14 @@ export function candidates(
     if (unit.call && unit.result) unit.kind = "pair";
     units.set(id, unit);
   }
-  for (const { entryId, message } of older) {
+  for (const [order, { entryId, message }] of older.entries()) {
     const m = message as unknown as Fields;
     if (
       (m.role === "toolResult" || m.role === "tool") &&
       typeof m.toolCallId === "string" &&
       !Object.hasOwn(state.prunedToolResults, m.toolCallId)
     )
-      add("result", m.toolCallId, entryId, m.toolName, visibleText(m.content), m);
+      add("result", m.toolCallId, entryId, m.toolName, visibleText(m.content), m, undefined, order);
     if (
       !cfg.pruneToolCallArgs ||
       m.role !== "assistant" ||

@@ -14,6 +14,19 @@ import { readWindow, refreshAnchors } from "./compaction-transcript.js";
 import { type CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
 
 type Params = Parameters<typeof delegateCompactionToRuntime>[0];
+export const FALLBACK_COMPACTION_INSTRUCTIONS =
+  "Keep verbatim: paths, cmds, exit codes, errors, IDs/SHAs/URLs, decisions, constraints, pending asks. !drop IDs; !invent outcomes.";
+
+function withFallbackInstructions(p: Params): Params {
+  const existing = p.customInstructions?.trim();
+  if (existing?.includes(FALLBACK_COMPACTION_INSTRUCTIONS)) return p;
+  return {
+    ...p,
+    customInstructions: existing
+      ? `${existing}\n${FALLBACK_COMPACTION_INSTRUCTIONS}`
+      : FALLBACK_COMPACTION_INSTRUCTIONS,
+  };
+}
 function addAnchors(
   state: CompactionStateV1,
   units: Candidate[],
@@ -62,8 +75,7 @@ export class SelectiveCompactor {
     if (
       cfg.enabled &&
       p.runtimeContext?.preflightCompactionTrigger !== "transcript_bytes" &&
-      p.sessionTarget &&
-      typeof this.runtime.decisions?.evaluate === "function"
+      p.sessionTarget
     ) {
       try {
         const result = await this.select(p, cfg);
@@ -76,7 +88,7 @@ export class SelectiveCompactor {
     const latestCfg = this.getConfig();
     if (latestCfg.enabled && !latestCfg.fallbackToRuntime)
       return { ok: false, compacted: false, reason: "jev-not-converged" };
-    const fallback = await delegateCompactionToRuntime(p);
+    const fallback = await delegateCompactionToRuntime(withFallbackInstructions(p));
     if (fallback.ok && fallback.compacted) {
       const ids = new Set([
         p.sessionId,
@@ -160,64 +172,139 @@ export class SelectiveCompactor {
       (targetTokens !== undefined && optimistic > targetTokens)
     )
       return;
-    const summary = (await getSessionEntryAsync(target).catch(() => undefined))?.activitySummary;
-    const activitySummary =
-      summary?.sessionId === p.sessionId ? summary.text.slice(0, cfg.activitySummaryMaxChars) : "";
-    const started = performance.now();
-    const pruned = await scoreCandidates(
-      this.runtime.decisions,
-      units,
-      activitySummary,
-      recentContext(raw, cfg.recentTurnsContextChars),
-      cfg,
-      agentId,
-      p.abortSignal,
-    );
-    const decisionLatencyMs = Math.round(performance.now() - started);
-    p.abortSignal?.throwIfAborted();
-    if (!this.getConfig().enabled) return;
-    const next = addAnchors(state, pruned, boundary, now);
-    const tokensAfter = count(next);
-    const reclaimed = tokensBefore - tokensAfter;
-    if (
-      reclaimed < (manual ? 1 : cfg.minReclaimedTokens) ||
-      (!manual && reclaimed / Math.max(1, tokensBefore) < cfg.minReclaimedRatio) ||
-      (targetTokens !== undefined && tokensAfter > targetTokens) ||
-      !(await this.store.save(next, p.abortSignal, assertEnabled))
-    )
-      return;
-    if (!this.getConfig().enabled) {
-      // Roll back the undelivered revision inside the per-session queue without the caller's
-      // abortSignal so simultaneous cancellation + disable cannot skip rollback.
-      try {
-        const restored = existing ? await this.store.save(state) : false;
-        if (!restored) await this.store.delete(p.sessionId);
-      } catch (error) {
-        this.store.evict(p.sessionId);
-        this.logger?.warn(
-          `context-engine: failed rolling back undelivered compaction revision ${next.revision} for session ${p.sessionId}: ${String(error)}`,
-        );
-        throw error;
+    const meetsGoal = (reclaimed: number, tokensAfter: number) =>
+      reclaimed >= (manual ? 1 : cfg.minReclaimedTokens) &&
+      (manual || reclaimed / Math.max(1, tokensBefore) >= cfg.minReclaimedRatio) &&
+      (targetTokens === undefined || tokensAfter <= targetTokens);
+    const persistRevision = async (next: CompactionStateV1) => {
+      if (!(await this.store.save(next, p.abortSignal, assertEnabled))) return false;
+      if (!this.getConfig().enabled) {
+        // Roll back the undelivered revision inside the per-session queue without the caller's
+        // abortSignal so simultaneous cancellation + disable cannot skip rollback.
+        try {
+          const restored = existing ? await this.store.save(state) : false;
+          if (!restored) await this.store.delete(p.sessionId);
+        } catch (error) {
+          this.store.evict(p.sessionId);
+          this.logger?.warn(
+            `context-engine: failed rolling back undelivered compaction revision ${next.revision} for session ${p.sessionId}: ${String(error)}`,
+          );
+          throw error;
+        }
+        return false;
       }
-      return;
+      return true;
+    };
+    const started = performance.now();
+    let fallbackCause: "decision_missing" | "decision_error" | "no_convergence" | undefined;
+    if (typeof this.runtime.decisions?.evaluate === "function") {
+      const summary = (await getSessionEntryAsync(target).catch(() => undefined))?.activitySummary;
+      const activitySummary =
+        summary?.sessionId === p.sessionId
+          ? summary.text.slice(0, cfg.activitySummaryMaxChars)
+          : "";
+      let pruned: Candidate[] | undefined;
+      try {
+        pruned = await scoreCandidates(
+          this.runtime.decisions,
+          units,
+          activitySummary,
+          recentContext(raw, cfg.recentTurnsContextChars),
+          cfg,
+          agentId,
+          p.abortSignal,
+        );
+      } catch {
+        p.abortSignal?.throwIfAborted();
+        fallbackCause = "decision_error";
+      }
+      const decisionLatencyMs = Math.round(performance.now() - started);
+      p.abortSignal?.throwIfAborted();
+      if (!this.getConfig().enabled) return;
+      if (pruned) {
+        const next = addAnchors(state, pruned, boundary, now);
+        const tokensAfter = count(next);
+        const reclaimed = tokensBefore - tokensAfter;
+        if (meetsGoal(reclaimed, tokensAfter)) {
+          if (!(await persistRevision(next))) return;
+          return {
+            ok: true,
+            compacted: true,
+            reason: "jev-selective",
+            result: {
+              tokensBefore,
+              tokensAfter,
+              firstKeptEntryId: boundary,
+              details: {
+                mode: "jev-selective",
+                revision: next.revision,
+                scoredUnits: units.length,
+                prunedToolCalls: pruned.filter((u) => u.call).length,
+                prunedToolResults: pruned.filter((u) => u.result).length,
+                keptVerbatim: units.length - pruned.length,
+                usedActivitySummary: !!activitySummary,
+                decisionLatencyMs,
+              },
+            },
+          };
+        }
+        fallbackCause = "no_convergence";
+      }
+    } else {
+      fallbackCause = "decision_missing";
     }
+    // Safe deterministic degradation: preserve conversation text, protected tail, and tool-call
+    // arguments; project only the oldest bulky tool results outside the protected window until
+    // the reclaim/budget target is met. If still insufficient, return undefined for runtime fallback.
+    const resultOnlyUnits: Candidate[] = units
+      .filter((u): u is Candidate & { result: NonNullable<Candidate["result"]> } => !!u.result)
+      .sort(
+        (a, b) =>
+          (a.resultOrder ?? Infinity) - (b.resultOrder ?? Infinity) ||
+          b.result.originalChars - a.result.originalChars,
+      )
+      .map((u) => ({
+        id: u.id,
+        kind: "toolResult",
+        result: u.result,
+        resultOrder: u.resultOrder,
+        preview: u.preview,
+        chars: u.result.originalChars,
+      }));
+    if (!resultOnlyUnits.length) return;
+    const degraded: Candidate[] = [];
+    let degradedState = state;
+    let degradedTokensAfter = tokensBefore;
+    let converged = false;
+    for (const unit of resultOnlyUnits) {
+      degraded.push(unit);
+      degradedState = addAnchors(state, degraded, boundary, now);
+      degradedTokensAfter = count(degradedState);
+      if (meetsGoal(tokensBefore - degradedTokensAfter, degradedTokensAfter)) {
+        converged = true;
+        break;
+      }
+    }
+    if (!converged || !this.getConfig().enabled) return;
+    if (!(await persistRevision(degradedState))) return;
     return {
       ok: true,
       compacted: true,
-      reason: "jev-selective",
+      reason: "jev-deterministic-fallback",
       result: {
         tokensBefore,
-        tokensAfter,
+        tokensAfter: degradedTokensAfter,
         firstKeptEntryId: boundary,
         details: {
-          mode: "jev-selective",
-          revision: next.revision,
+          mode: "jev-deterministic-fallback",
+          fallbackCause,
+          revision: degradedState.revision,
           scoredUnits: units.length,
-          prunedToolCalls: pruned.filter((u) => u.call).length,
-          prunedToolResults: pruned.filter((u) => u.result).length,
-          keptVerbatim: units.length - pruned.length,
-          usedActivitySummary: !!activitySummary,
-          decisionLatencyMs,
+          prunedToolCalls: 0,
+          prunedToolResults: degraded.length,
+          keptVerbatim: units.length - degraded.length,
+          usedActivitySummary: false,
+          decisionLatencyMs: Math.round(performance.now() - started),
         },
       },
     };

@@ -6,7 +6,12 @@ import {
   stateKey,
   type CompactionStateV1,
 } from "./compaction-state.js";
-import { projectCompactedMessages } from "./compaction-projection.js";
+import {
+  COMPACTION_RECALL_HINT_MARKER,
+  appendCompactionSummaryRecallHint,
+  formatCompactionRecallHint,
+  projectCompactedMessages,
+} from "./compaction-projection.js";
 import { candidates, protectedSplit, recentContext } from "./compaction-candidates.js";
 import { reconstructWindow, refreshAnchors } from "./compaction-transcript.js";
 import { parseConfig } from "./config.js";
@@ -116,7 +121,7 @@ describe("active transcript projection", () => {
           {
             type: "text",
             text:
-              "[Compacted tool result: read, 2000 chars omitted. Retrieve via sessions_history(sessionKey=" +
+              "[Compacted tool result: read; 2000 chars -> sessions_history(sessionKey=" +
               JSON.stringify(sessionKey) +
               ', sessionId="s", messageId=' +
               JSON.stringify(rec.entryId) +
@@ -260,4 +265,67 @@ it("recomputes replayFingerprint when a message or block is mutated without a sn
   const fp1 = replayFingerprint(mutableResult);
   mutableResult.content = [{ type: "text", text: "second" }];
   expect(replayFingerprint(mutableResult)).not.toBe(fp1);
+});
+
+describe("fallback compaction summary recall hint", () => {
+  const compactionSummary = {
+    role: "compactionSummary",
+    summary: "## Goal\nCondensed earlier turns.",
+    tokensBefore: 12000,
+    timestamp: 100,
+  };
+  const branchSummary = {
+    role: "branchSummary",
+    summary: "Returned from branch.",
+    fromId: "b1",
+    timestamp: 101,
+  };
+
+  it("appends an ephemeral single-line recall hint when sessions_history is available", () => {
+    const raw = asMessages([Object.freeze({ ...compactionSummary }), branchSummary, user]);
+    const out = appendCompactionSummaryRecallHint(raw, {
+      sessionKey,
+      availableTools: new Set(["read", "sessions_history"]),
+    }) as any[];
+    expect(out).not.toBe(raw);
+    expect(out[0]).not.toBe(raw[0]);
+    expect(out[1]).toBe(branchSummary);
+    expect(out[2]).toBe(user);
+    const hint = formatCompactionRecallHint(sessionKey);
+    expect(hint).not.toContain("\n");
+    expect(hint).toContain(COMPACTION_RECALL_HINT_MARKER);
+    expect(hint).toContain(`sessionKey=${JSON.stringify(sessionKey)}`);
+    expect(hint).toContain("conversationOnly:true");
+    expect(hint).toContain('view:"exec"|"files"');
+    expect(hint).toContain("cursor:olderCursor");
+    expect(hint).toContain("maxChars<=64000");
+    expect(out[0].summary).toBe(`${compactionSummary.summary}\n\n${hint}`);
+    expect((raw[0] as any).summary).toBe(compactionSummary.summary);
+  });
+
+  it("omits the hint without sessions_history permission or sessionKey", () => {
+    const raw = asMessages([compactionSummary, user]);
+    for (const ctx of [
+      { sessionKey, availableTools: new Set<string>() },
+      { sessionKey, availableTools: new Set(["read", "exec"]) },
+      { sessionKey, availableTools: undefined },
+      { sessionKey: "", availableTools: new Set(["sessions_history"]) },
+      { availableTools: new Set(["sessions_history"]) },
+    ]) {
+      expect(appendCompactionSummaryRecallHint(raw, ctx)).toBe(raw);
+    }
+  });
+
+  it("is idempotent on replayed summaries and a no-op without compaction summaries", () => {
+    const ctx = { sessionKey, availableTools: new Set(["sessions_history"]) };
+    const noSummary = asMessages([branchSummary, user]);
+    expect(appendCompactionSummaryRecallHint(noSummary, ctx)).toBe(noSummary);
+
+    const raw = asMessages([compactionSummary, user]);
+    const once = appendCompactionSummaryRecallHint(raw, ctx);
+    const twice = appendCompactionSummaryRecallHint(once, ctx);
+    expect(twice).toBe(once);
+    const summaryText = (once[0] as any).summary as string;
+    expect(summaryText.split(COMPACTION_RECALL_HINT_MARKER)).toHaveLength(2);
+  });
 });

@@ -4,7 +4,7 @@ import {
   loadTranscriptEvents,
   getSessionEntryAsync,
 } from "openclaw/plugin-sdk/session-store-runtime";
-import { SelectiveCompactor } from "./compaction-engine.js";
+import { FALLBACK_COMPACTION_INSTRUCTIONS, SelectiveCompactor } from "./compaction-engine.js";
 import { CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
 import { scoreCandidates } from "./compaction-decisions.js";
 import type { Candidate } from "./compaction-candidates.js";
@@ -100,9 +100,21 @@ it("selectively commits and refreshes stale counts and drifted anchors without a
   expect(evaluate).toHaveBeenCalledTimes(1);
   expect(fallback).not.toHaveBeenCalled();
   evaluate.mockImplementation(async (batch) => answers(batch, 1));
+  // First forced pass exposes a previously-protected bulky toolResult -> deterministic fallback saves it.
+  const degraded = await engine.compact({ ...params, runtimeContext: { forceReason: "overflow" } });
+  expect(degraded.reason).toBe("jev-deterministic-fallback");
+  expect(fallback).not.toHaveBeenCalled();
+  // Once no unpruned bulky toolResults remain, forced compaction delegates to runtime with fidelity instructions.
+  fallback.mockResolvedValue({ ok: true, compacted: false });
   for (const forceReason of ["overflow", "manual"]) {
+    fallback.mockClear();
     await engine.compact({ ...params, runtimeContext: { forceReason } });
-    expect(fallback).toHaveBeenCalled();
+    expect(fallback).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: params.sessionId,
+        customInstructions: FALLBACK_COMPACTION_INSTRUCTIONS,
+      }),
+    );
   }
 });
 it.each([
@@ -118,33 +130,104 @@ it.each([
   evaluate.mockImplementation(async (batch) => answers(batch, 1));
   fallback.mockClear();
   const forced = await engine.compact({ ...params, ...override });
-  expect(forced.reason).not.toBe("jev-already-bounded");
+  expect(forced.reason).toBe("jev-deterministic-fallback");
+  // Second forced pass has no remaining unpruned bulky toolResults -> delegates to runtime.
+  const delegated = await engine.compact({ ...params, ...override });
+  expect(delegated.reason).not.toBe("jev-already-bounded");
   expect(fallback).toHaveBeenCalledTimes(1);
 });
 it.each([
-  "unavailable",
-  "missing-runtime",
-  "timeout",
+  ["unavailable", "decision_error"],
+  ["missing-runtime", "decision_missing"],
+  ["timeout", "decision_error"],
+  ["no-convergence", "no_convergence"],
+  ["invalid-score", "decision_error"],
+] as const)(
+  "degrades deterministically on %s, projecting only the oldest bulky tool results needed",
+  async (reason, expectedCause) => {
+    const { engine, db, evaluate, runtime } = setup();
+    switch (reason) {
+      case "unavailable":
+        evaluate.mockResolvedValue({ status: "unavailable" } as any);
+        break;
+      case "missing-runtime":
+        runtime.decisions = undefined;
+        break;
+      case "timeout":
+        evaluate.mockImplementation(() => new Promise(() => {}));
+        break;
+      case "no-convergence":
+        evaluate.mockImplementation(async (b) => answers(b, 0.5));
+        break;
+      case "invalid-score":
+        evaluate.mockImplementation(async (b) => answers(b, NaN));
+        break;
+    }
+    // Mix an assistant toolCall + user text + 12 bulky toolResults + protected recent turns.
+    const mixed = [
+      {
+        id: "c-entry",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "conversation preserved" },
+            { type: "toolCall", id: "call0", name: "read", arguments: { data: "x".repeat(3000) } },
+          ],
+        },
+      },
+      ...rows(),
+    ];
+    vi.mocked(loadTranscriptEvents).mockResolvedValue(mixed);
+    const compact =
+      reason === "timeout"
+        ? new SelectiveCompactor({ ...cfg, decisionTimeoutMs: 10 }, runtime, setup().store)
+        : engine;
+    const storeDb = reason === "timeout" ? undefined : db;
+    const result = await compact.compact(params);
+    expect(result).toMatchObject({
+      ok: true,
+      compacted: true,
+      reason: "jev-deterministic-fallback",
+      result: {
+        details: {
+          mode: "jev-deterministic-fallback",
+          fallbackCause: expectedCause,
+          prunedToolCalls: 0,
+        },
+      },
+    });
+    expect(fallback).not.toHaveBeenCalled();
+    const prunedCount = (result.result?.details as { prunedToolResults: number }).prunedToolResults;
+    expect(prunedCount).toBeGreaterThan(0);
+    // Stops once target/reclaim goal is met rather than wiping every older tool result.
+    expect(prunedCount).toBeLessThan(12);
+    if (storeDb) {
+      const saved = storeDb.get("sid")!;
+      // Oldest tool results are pruned first; toolCall args and newer tool results stay verbatim.
+      expect(saved.prunedToolCalls).toEqual({});
+      expect(saved.prunedToolResults.call0).toBeDefined();
+      expect(saved.prunedToolResults.call11).toBeUndefined();
+    }
+    if (reason === "missing-runtime") expect(evaluate).not.toHaveBeenCalled();
+    else expect(evaluate).toHaveBeenCalled();
+  },
+);
+it.each([
   "transcript_bytes",
   "missing-target",
   "protected",
   "too-large",
-  "no-convergence",
-  "invalid-score",
   "target",
-])("delegates on %s", async (reason) => {
+  "insufficient-degradation",
+])("delegates with fidelity instructions on %s", async (reason) => {
   const { engine, db, store, evaluate, runtime } = setup();
-  const p = { ...params, runtimeContext: {} };
+  const p: Parameters<typeof engine.compact>[0] = {
+    ...params,
+    runtimeContext: {},
+    customInstructions: "Caller note.",
+  };
   switch (reason) {
-    case "unavailable":
-      evaluate.mockResolvedValue({ status: "unavailable" } as any);
-      break;
-    case "missing-runtime":
-      runtime.decisions = undefined;
-      break;
-    case "timeout":
-      evaluate.mockImplementation(() => new Promise(() => {}));
-      break;
     case "transcript_bytes":
       p.runtimeContext = { preflightCompactionTrigger: "transcript_bytes" };
       break;
@@ -158,14 +241,32 @@ it.each([
       vi.mocked(loadTranscriptEvents).mockResolvedValue(rows(5400));
       p.sessionKey = "";
       break;
-    case "no-convergence":
-      evaluate.mockImplementation(async (b) => answers(b, 0.5));
-      break;
-    case "invalid-score":
-      evaluate.mockImplementation(async (b) => answers(b, NaN));
-      break;
     case "target":
       p.tokenBudget = 50;
+      break;
+    case "insufficient-degradation":
+      // Decision unavailable and only tool-call args (no toolResults) are bulky -> deterministic
+      // degradation cannot prune tool calls, so it falls back to runtime compaction.
+      runtime.decisions = undefined;
+      vi.mocked(loadTranscriptEvents).mockResolvedValue([
+        {
+          id: "e0",
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "call0",
+                name: "write",
+                arguments: { data: "x".repeat(9000) },
+              },
+            ],
+          },
+        },
+        { id: "e1", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+        { id: "e2", type: "message", message: { role: "assistant", content: "ok" } },
+      ]);
       break;
   }
   // Distinguish the durable limit from the optimistic target check (large IDs in stubs).
@@ -188,17 +289,20 @@ it.each([
   };
   await store.save(seed);
   await store.save({ ...seed, sessionId: "sid" });
-  const compact =
-    reason === "timeout"
-      ? new SelectiveCompactor({ ...cfg, decisionTimeoutMs: 10 }, runtime, store)
-      : engine;
-  const result = await compact.compact(p);
+  const result = await engine.compact(p);
   expect(result.compacted).toBe(true);
-  expect(fallback).toHaveBeenCalledWith(p);
+  expect(fallback).toHaveBeenCalledWith({
+    ...p,
+    customInstructions: `Caller note.\n${FALLBACK_COMPACTION_INSTRUCTIONS}`,
+  });
   if (
-    ["transcript_bytes", "protected", "target", "missing-target", "missing-runtime"].includes(
-      reason,
-    )
+    [
+      "transcript_bytes",
+      "protected",
+      "target",
+      "missing-target",
+      "insufficient-degradation",
+    ].includes(reason)
   )
     expect(evaluate).not.toHaveBeenCalled();
   else expect(evaluate).toHaveBeenCalled();
