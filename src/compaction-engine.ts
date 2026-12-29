@@ -161,21 +161,30 @@ export class SelectiveCompactor {
         },
       };
     const split = protectedSplit(projected, tokensBefore, cfg);
-    const units = candidates(window.messages.slice(0, split), state, cfg, now, fingerprintCache);
-    if (!units.length) return;
+    const allUnits = candidates(
+      window.messages.slice(0, split),
+      state,
+      cfg,
+      now,
+      fingerprintCache,
+      Infinity,
+    );
+    if (!allUnits.length) return;
     const boundary = window.messages[split].entryId;
     const count = (s: CompactionStateV1) =>
       window.compactionSummaryTokens + estimateTokens(projectCompactedMessages(raw, s, projection));
-    const optimistic = count(addAnchors(state, units, boundary, now));
-    if (
-      tokensBefore - optimistic < cfg.minReclaimedTokens ||
-      (targetTokens !== undefined && optimistic > targetTokens)
-    )
-      return;
     const meetsGoal = (reclaimed: number, tokensAfter: number) =>
       reclaimed >= (manual ? 1 : cfg.minReclaimedTokens) &&
       (manual || reclaimed / Math.max(1, tokensBefore) >= cfg.minReclaimedRatio) &&
       (targetTokens === undefined || tokensAfter <= targetTokens);
+    const optimisticAll = count(addAnchors(state, allUnits, boundary, now));
+    if (!meetsGoal(tokensBefore - optimisticAll, optimisticAll)) return;
+    const decisionCap = Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch);
+    const decisionUnits = allUnits.slice(0, decisionCap);
+    const optimisticDecision =
+      decisionUnits.length === allUnits.length
+        ? optimisticAll
+        : count(addAnchors(state, decisionUnits, boundary, now));
     const persistRevision = async (next: CompactionStateV1) => {
       if (!(await this.store.save(next, p.abortSignal, assertEnabled))) return false;
       if (!this.getConfig().enabled) {
@@ -198,65 +207,70 @@ export class SelectiveCompactor {
     const started = performance.now();
     let fallbackCause: "decision_missing" | "decision_error" | "no_convergence" | undefined;
     if (typeof this.runtime.decisions?.evaluate === "function") {
-      const summary = (await getSessionEntryAsync(target).catch(() => undefined))?.activitySummary;
-      const activitySummary =
-        summary?.sessionId === p.sessionId
-          ? summary.text.slice(0, cfg.activitySummaryMaxChars)
-          : "";
-      let pruned: Candidate[] | undefined;
-      try {
-        pruned = await scoreCandidates(
-          this.runtime.decisions,
-          units,
-          activitySummary,
-          recentContext(raw, cfg.recentTurnsContextChars),
-          cfg,
-          agentId,
-          p.abortSignal,
-        );
-      } catch {
-        p.abortSignal?.throwIfAborted();
-        fallbackCause = "decision_error";
-      }
-      const decisionLatencyMs = Math.round(performance.now() - started);
-      p.abortSignal?.throwIfAborted();
-      if (!this.getConfig().enabled) return;
-      if (pruned) {
-        const next = addAnchors(state, pruned, boundary, now);
-        const tokensAfter = count(next);
-        const reclaimed = tokensBefore - tokensAfter;
-        if (meetsGoal(reclaimed, tokensAfter)) {
-          if (!(await persistRevision(next))) return;
-          return {
-            ok: true,
-            compacted: true,
-            reason: "jev-selective",
-            result: {
-              tokensBefore,
-              tokensAfter,
-              firstKeptEntryId: boundary,
-              details: {
-                mode: "jev-selective",
-                revision: next.revision,
-                scoredUnits: units.length,
-                prunedToolCalls: pruned.filter((u) => u.call).length,
-                prunedToolResults: pruned.filter((u) => u.result).length,
-                keptVerbatim: units.length - pruned.length,
-                usedActivitySummary: !!activitySummary,
-                decisionLatencyMs,
-              },
-            },
-          };
-        }
+      if (!meetsGoal(tokensBefore - optimisticDecision, optimisticDecision)) {
         fallbackCause = "no_convergence";
+      } else {
+        const summary = (await getSessionEntryAsync(target).catch(() => undefined))
+          ?.activitySummary;
+        const activitySummary =
+          summary?.sessionId === p.sessionId
+            ? summary.text.slice(0, cfg.activitySummaryMaxChars)
+            : "";
+        let pruned: Candidate[] | undefined;
+        try {
+          pruned = await scoreCandidates(
+            this.runtime.decisions,
+            decisionUnits,
+            activitySummary,
+            recentContext(raw, cfg.recentTurnsContextChars),
+            cfg,
+            agentId,
+            p.abortSignal,
+          );
+        } catch {
+          p.abortSignal?.throwIfAborted();
+          fallbackCause = "decision_error";
+        }
+        const decisionLatencyMs = Math.round(performance.now() - started);
+        p.abortSignal?.throwIfAborted();
+        if (!this.getConfig().enabled) return;
+        if (pruned) {
+          const next = addAnchors(state, pruned, boundary, now);
+          const tokensAfter = count(next);
+          const reclaimed = tokensBefore - tokensAfter;
+          if (meetsGoal(reclaimed, tokensAfter)) {
+            if (!(await persistRevision(next))) return;
+            return {
+              ok: true,
+              compacted: true,
+              reason: "jev-selective",
+              result: {
+                tokensBefore,
+                tokensAfter,
+                firstKeptEntryId: boundary,
+                details: {
+                  mode: "jev-selective",
+                  revision: next.revision,
+                  scoredUnits: decisionUnits.length,
+                  prunedToolCalls: pruned.filter((u) => u.call).length,
+                  prunedToolResults: pruned.filter((u) => u.result).length,
+                  keptVerbatim: decisionUnits.length - pruned.length,
+                  usedActivitySummary: !!activitySummary,
+                  decisionLatencyMs,
+                },
+              },
+            };
+          }
+          fallbackCause = "no_convergence";
+        }
       }
     } else {
       fallbackCause = "decision_missing";
     }
     // Safe deterministic degradation: preserve conversation text, protected tail, and tool-call
     // arguments; project only the oldest bulky tool results outside the protected window until
-    // the reclaim/budget target is met. If still insufficient, return undefined for runtime fallback.
-    const resultOnlyUnits: Candidate[] = units
+    // the reclaim/budget target is met. Never truncate by the Decision API candidate cap.
+    const resultOnlyUnits: Candidate[] = allUnits
       .filter((u): u is Candidate & { result: NonNullable<Candidate["result"]> } => !!u.result)
       .sort(
         (a, b) =>
@@ -299,10 +313,10 @@ export class SelectiveCompactor {
           mode: "jev-deterministic-fallback",
           fallbackCause,
           revision: degradedState.revision,
-          scoredUnits: units.length,
+          scoredUnits: allUnits.length,
           prunedToolCalls: 0,
           prunedToolResults: degraded.length,
-          keptVerbatim: units.length - degraded.length,
+          keptVerbatim: allUnits.length - degraded.length,
           usedActivitySummary: false,
           decisionLatencyMs: Math.round(performance.now() - started),
         },

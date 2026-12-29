@@ -761,7 +761,8 @@ it("attaches an idempotent ephemeral recall hint to compactionSummary only with 
     typeof engine.assemble
   >[0]["messages"];
 
-  // Without sessions_history permission: untouched.
+  // Without sessions_history permission: untouched; estimatedTokens still counts summary text.
+  let withoutHintTokens = 0;
   for (const availableTools of [undefined, new Set(["read"])]) {
     const res = await engine.assemble({
       ...params,
@@ -769,10 +770,19 @@ it("attaches an idempotent ephemeral recall hint to compactionSummary only with 
       availableTools,
     });
     expect(res.messages[0]).toBe(summaryMsg);
+    expect(res.estimatedTokens).toBeGreaterThanOrEqual(Math.ceil(summaryMsg.summary.length / 4));
+    withoutHintTokens = res.estimatedTokens;
   }
 
-  // With sessions_history permission: ephemeral hint added, input unmutated, modelGuidance unaffected.
+  // With sessions_history permission: ephemeral hint added, input unmutated, estimatedTokens
+  // reflects the appended recall hint delta, and modelGuidance placement is unaffected.
   const tools = new Set(["read", "sessions_history"]);
+  const withHintNoGuidance = await engine.assemble({
+    ...params,
+    messages: inputMessages,
+    availableTools: tools,
+  });
+  expect(withHintNoGuidance.estimatedTokens).toBeGreaterThan(withoutHintTokens);
   const first = await engine.assemble({
     ...params,
     model: "grok-4.7",

@@ -154,6 +154,8 @@ describe("active transcript projection", () => {
     expect(pair.kind).toBe("pair");
     expect(pair.preview.length).toBeLessThanOrEqual(cfg.previewChars);
     expect(pair.preview).toContain("tail");
+    expect(pair.preview).toContain("...");
+    expect(pair.preview).not.toMatch(/[^\x00-\x7F]/);
     expect(candidates(v, { ...state, prunedToolCalls: {} }, cfg, 0)[0].kind).toBe("toolCall");
     expect(candidates(v, empty, { ...cfg, pruneToolCallArgs: false }, 0)[0].kind).toBe(
       "toolResult",

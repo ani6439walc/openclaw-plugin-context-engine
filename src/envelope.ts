@@ -91,7 +91,10 @@ export function estimateTokens(messages: readonly AgentMessage[]): number {
   let chars = 0;
   for (const msg of messages) {
     // Count structured tool arguments/results as well as text. Image bytes are not text tokens.
-    if (!("content" in msg)) continue;
+    if (!("content" in msg)) {
+      if ("summary" in msg && typeof msg.summary === "string") chars += msg.summary.length;
+      continue;
+    }
     if (typeof msg.content === "string") chars += msg.content.length;
     else if (Array.isArray(msg.content))
       for (const block of msg.content) {

@@ -387,3 +387,50 @@ it("limits v1 batches, concurrent calls, payload bytes and uses strict threshold
     ),
   ).rejects.toThrow();
 });
+it("does not truncate deterministic degradation by the Decision API candidate cap", async () => {
+  // Decision cap is 2 (1 batch x 2 questions), while 6 older bulky toolResults (~750 tokens each)
+  // are needed to reclaim >= 3000 tokens. Deterministic fallback must evaluate all 6 without
+  // falling back to lossy runtime compaction.
+  const { engine, db, evaluate } = setup({
+    ...cfg,
+    maxBatches: 1,
+    maxQuestionsPerBatch: 2,
+    minReclaimedTokens: 3000,
+    fallbackToRuntime: false,
+  });
+  const manyResults = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: "old" + i,
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "old-call-" + i,
+        timestamp: i,
+        toolName: "read",
+        content: [{ type: "text", text: "b".repeat(3000) }],
+      },
+    })),
+    { id: "tail-u", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "tail-a", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(manyResults);
+  const res = await engine.compact({ ...params, tokenBudget: 2400 });
+  expect(res).toMatchObject({
+    ok: true,
+    compacted: true,
+    reason: "jev-deterministic-fallback",
+    result: {
+      details: {
+        mode: "jev-deterministic-fallback",
+        fallbackCause: "no_convergence",
+        scoredUnits: 6,
+      },
+    },
+  });
+  expect(evaluate).not.toHaveBeenCalled();
+  expect(fallback).not.toHaveBeenCalled();
+  const prunedCount = (res.result?.details as { prunedToolResults: number }).prunedToolResults;
+  expect(prunedCount).toBeGreaterThan(2);
+  expect(Object.keys(db.get("sid")!.prunedToolResults).length).toBe(prunedCount);
+  expect(db.get("sid")!.prunedToolResults["old-call-0"]).toBeDefined();
+});

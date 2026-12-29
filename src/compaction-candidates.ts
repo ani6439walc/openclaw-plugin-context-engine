@@ -48,8 +48,11 @@ export interface Candidate {
 }
 function preview(s: string, max: number) {
   if (s.length <= max) return s;
-  const tail = Math.floor(max / 3);
-  return s.slice(0, max - tail - 1) + "…" + s.slice(-tail);
+  if (max <= 3) return s.slice(0, max);
+  const tail = Math.floor((max - 3) / 3);
+  return tail > 0
+    ? s.slice(0, max - tail - 3) + "..." + s.slice(-tail)
+    : s.slice(0, max - 3) + "...";
 }
 export function candidates(
   older: ActiveMessage[],
@@ -57,6 +60,7 @@ export function candidates(
   cfg: CompactionConfig,
   now: number,
   fingerprintCache?: FingerprintCache,
+  limit = Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch),
 ) {
   const units = new Map<string, Candidate>();
   function add(
@@ -116,9 +120,8 @@ export function candidates(
       add("call", b.id, entryId, b.name, JSON.stringify(b[argsField(b)]) ?? "", m, b);
     }
   }
-  return [...units.values()]
-    .sort((a, b) => b.chars - a.chars)
-    .slice(0, Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch));
+  const sorted = [...units.values()].sort((a, b) => b.chars - a.chars);
+  return Number.isFinite(limit) ? sorted.slice(0, Math.max(0, limit)) : sorted;
 }
 export function recentContext(messages: AgentMessage[], limit: number) {
   const parts: string[] = [];
