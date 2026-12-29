@@ -25,6 +25,8 @@ import {
 } from "./compaction-state.js";
 
 type Params = Parameters<typeof delegateCompactionToRuntime>[0];
+const FALLBACK_YIELD_CHUNK = 16;
+const yieldEventLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 export const FALLBACK_COMPACTION_INSTRUCTIONS =
   "Keep verbatim: paths, cmds, exit codes, errors, IDs/SHAs/URLs, decisions, constraints, pending asks. !drop IDs; !invent outcomes.";
 
@@ -152,12 +154,13 @@ export class SelectiveCompactor {
     const compactionSummaryTokens = (() => {
       const summary = window.compactionSummary;
       if (summary === undefined) return window.compactionSummaryTokens;
+      const rawTokens = Math.ceil(summary.length / 4);
       if (!p.sessionKey || summary.includes(COMPACTION_RECALL_HINT_MARKER)) {
-        return Math.ceil(summary.length / 4);
+        return rawTokens;
       }
       const hint = formatCompactionRecallHint(p.sessionKey);
       const augmented = summary.trim().length > 0 ? `${summary.trimEnd()}\n\n${hint}` : hint;
-      return Math.ceil(augmented.length / 4);
+      return Math.max(rawTokens, Math.ceil(augmented.length / 4));
     })();
     let baseChars = 0;
     for (const msg of projected) baseChars += messageTextChars(msg);
@@ -213,6 +216,11 @@ export class SelectiveCompactor {
     const callSavingsChars = new Map<string, number>();
     const resultSavingsChars = new Map<string, number>();
     for (let i = 0; i < projected.length; i++) {
+      if (i > 0 && i % FALLBACK_YIELD_CHUNK === 0) {
+        p.abortSignal?.throwIfAborted();
+        await yieldEventLoop();
+        p.abortSignal?.throwIfAborted();
+      }
       p.abortSignal?.throwIfAborted();
       const beforeMsg = projected[i];
       const afterMsg = projectedAll[i];
@@ -241,7 +249,7 @@ export class SelectiveCompactor {
         }
       }
     }
-    const maxPositiveSavingsChars = (units: readonly Candidate[]) => {
+    const maxPairedSavingsChars = (units: readonly Candidate[]) => {
       let total = 0;
       for (const u of units) {
         const callDelta = u.call ? (callSavingsChars.get(u.id) ?? 0) : 0;
@@ -251,15 +259,24 @@ export class SelectiveCompactor {
       }
       return total;
     };
-    const optimisticTokensFor = (units: readonly Candidate[]) =>
-      compactionSummaryTokens +
-      Math.ceil(Math.max(0, baseChars - maxPositiveSavingsChars(units)) / 4);
-    const optimisticAll = optimisticTokensFor(allUnits);
-    if (!meetsGoal(tokensBefore - optimisticAll, optimisticAll)) return;
+    const maxResultOnlySavingsChars = (units: readonly Candidate[]) => {
+      let total = 0;
+      for (const u of units) {
+        if (!u.result) continue;
+        const resultDelta = resultSavingsChars.get(u.id) ?? 0;
+        if (resultDelta > 0) total += resultDelta;
+      }
+      return total;
+    };
+    const optimisticTokens = (savingsChars: number) =>
+      compactionSummaryTokens + Math.ceil(Math.max(0, baseChars - savingsChars) / 4);
     const decisionCap = Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch);
     const decisionUnits = allUnits.slice(0, decisionCap);
-    const optimisticDecision =
-      decisionUnits.length === allUnits.length ? optimisticAll : optimisticTokensFor(decisionUnits);
+    const optimisticDecision = optimisticTokens(maxPairedSavingsChars(decisionUnits));
+    const optimisticResultOnly = optimisticTokens(maxResultOnlySavingsChars(allUnits));
+    const canDecisionFit = meetsGoal(tokensBefore - optimisticDecision, optimisticDecision);
+    const canResultOnlyFit = meetsGoal(tokensBefore - optimisticResultOnly, optimisticResultOnly);
+    if (!canDecisionFit && !canResultOnlyFit) return;
     const persistRevision = async (next: CompactionStateV1) => {
       if (!(await this.store.save(next, p.abortSignal, assertEnabled))) return false;
       if (!this.getConfig().enabled) {
@@ -282,7 +299,7 @@ export class SelectiveCompactor {
     const started = performance.now();
     let fallbackCause: "decision_missing" | "decision_error" | "no_convergence" | undefined;
     if (typeof this.runtime.decisions?.evaluate === "function") {
-      if (!meetsGoal(tokensBefore - optimisticDecision, optimisticDecision)) {
+      if (!canDecisionFit) {
         fallbackCause = "no_convergence";
       } else {
         const summary = (await getSessionEntryAsync(target).catch(() => undefined))
@@ -342,9 +359,10 @@ export class SelectiveCompactor {
     } else {
       fallbackCause = "decision_missing";
     }
+    if (!canResultOnlyFit) return;
     // Safe deterministic degradation: preserve conversation text, protected tail, and tool-call
     // arguments; scan oldest-first over strictly shrinking tool results within the 56 KiB durable
-    // state limit in O(N) while honoring abortSignal, then verify once with count() before saving.
+    // state limit in O(N) with chunked async yields so host timers can cancel mid-fallback.
     const resultOnlyUnits: Array<Candidate & { savedChars: number }> = allUnits
       .filter((u): u is Candidate & { result: NonNullable<Candidate["result"]> } => {
         if (!u.result) return false;
@@ -379,8 +397,14 @@ export class SelectiveCompactor {
     const degraded: Candidate[] = [];
     let savedChars = 0;
     let converged = false;
-    for (const unit of resultOnlyUnits) {
+    for (let idx = 0; idx < resultOnlyUnits.length; idx++) {
+      if (idx > 0 && idx % FALLBACK_YIELD_CHUNK === 0) {
+        p.abortSignal?.throwIfAborted();
+        await yieldEventLoop();
+        p.abortSignal?.throwIfAborted();
+      }
       p.abortSignal?.throwIfAborted();
+      const unit = resultOnlyUnits[idx];
       const entryBytes =
         (hasResultEntries ? 1 : 0) +
         Buffer.byteLength(JSON.stringify(unit.id)) +

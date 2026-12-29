@@ -652,3 +652,170 @@ it("bounds uncapped deterministic fallback to 56 KiB durable state and honors ca
   expect(fallback).not.toHaveBeenCalled();
   expect(cancelling.db.size).toBe(0);
 });
+
+it("allows result-only deterministic fallback when paired call growth outweighs result savings", async () => {
+  // Long sessionKey makes each stub ~560 chars:
+  // - 210-char toolCall args GROW by ~350 chars
+  // - 850-char toolResult SHRINKS by ~290 chars
+  // Net paired delta is negative savings (grows by ~60 chars), so paired Decision cannot fit,
+  // while result-only deterministic fallback keeps toolCall args verbatim and reclaims from results.
+  const longKey = "agent:main:discord:channel:" + "k".repeat(380);
+  const pairs = Array.from({ length: 10 }, (_, i) => [
+    {
+      id: "c" + i,
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: i,
+        content: [
+          {
+            type: "toolCall",
+            id: "pair-" + i,
+            name: "read",
+            arguments: { d: "a".repeat(200) },
+          },
+        ],
+      },
+    },
+    {
+      id: "r" + i,
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "pair-" + i,
+        timestamp: i,
+        toolName: "read",
+        content: [{ type: "text", text: "R".repeat(680) }],
+      },
+    },
+  ]).flat();
+  vi.mocked(loadTranscriptEvents).mockResolvedValue([
+    ...pairs,
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(150) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ]);
+  const { engine, db, evaluate } = setup({
+    ...cfg,
+    maxBatches: 1,
+    maxQuestionsPerBatch: 8,
+    minCandidateChars: 200,
+    minReclaimedTokens: 200,
+  });
+  fallback.mockClear();
+  const res = await engine.compact({
+    ...params,
+    sessionKey: longKey,
+    tokenBudget: 4000,
+  });
+  expect(res).toMatchObject({
+    ok: true,
+    compacted: true,
+    reason: "jev-deterministic-fallback",
+    result: {
+      details: {
+        mode: "jev-deterministic-fallback",
+        fallbackCause: "no_convergence",
+        prunedToolCalls: 0,
+      },
+    },
+  });
+  expect(evaluate).not.toHaveBeenCalled();
+  expect(fallback).not.toHaveBeenCalled();
+  expect(db.get("sid")!.prunedToolCalls).toEqual({});
+  expect(Object.keys(db.get("sid")!.prunedToolResults).length).toBeGreaterThan(0);
+});
+
+it("reserves max(raw, augmented) summary tokens when trailing whitespace exceeds recall hint length", async () => {
+  // Raw summary has 1200 trailing spaces -> rawTokens = ceil(1400/4) = 350.
+  // Trimmed + recall hint is only ~408 chars -> augmentedTokens ~ 102 < 350.
+  // When sessions_history is unavailable, assemble() keeps the untouched 350-token raw summary.
+  const paddedSummary = "S".repeat(200) + " ".repeat(1200);
+  const rawSummaryTokens = Math.ceil(paddedSummary.length / 4);
+  const hint = formatCompactionRecallHint(params.sessionKey);
+  const augmentedTokens = Math.ceil(`${paddedSummary.trimEnd()}\n\n${hint}`.length / 4);
+  expect(rawSummaryTokens).toBeGreaterThan(augmentedTokens);
+
+  const summaryEvents = [
+    { id: "c0", type: "compaction", summary: paddedSummary, firstKeptEntryId: "e0" },
+    {
+      id: "e0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "only",
+        timestamp: 1,
+        toolName: "read",
+        content: [{ type: "text", text: "a".repeat(2400) }],
+      },
+    },
+    { id: "e1", type: "message", message: { role: "user", content: "recent ".repeat(200) } },
+    { id: "e2", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(summaryEvents);
+
+  // Pruned message tokens ~ 390.
+  // With augmented summary: 102 + 390 = 492. With raw summary: 350 + 390 = 740.
+  // Pick targetTokens = 600 (tokenBudget = 800): strictly between 492 and 740!
+  const { engine, db } = setup({ ...cfg, minReclaimedTokens: 100 });
+  fallback.mockClear();
+  const res = await engine.compact({ ...params, tokenBudget: 800 });
+  expect(res.compacted).toBe(true);
+  expect(fallback).toHaveBeenCalledTimes(1);
+  expect(db.size).toBe(0);
+
+  // Also verify jev-already-bounded does not falsely approve when raw summary puts it over target.
+  const bounded = setup({ ...cfg, minReclaimedTokens: 100 });
+  await bounded.store.save({
+    version: 1,
+    sessionId: "sid",
+    revision: 1,
+    updatedAtMs: 1,
+    boundaryEntryId: "e1",
+    prunedToolCalls: {},
+    prunedToolResults: {
+      only: { entryId: "e0", toolName: "read", originalChars: 2400, prunedAtMs: 1 },
+    },
+  });
+  fallback.mockClear();
+  const boundedRes = await bounded.engine.compact({ ...params, tokenBudget: 800 });
+  expect(boundedRes.reason).not.toBe("jev-already-bounded");
+  expect(fallback).toHaveBeenCalledTimes(1);
+});
+
+it("observes a host timer abort mid-fallback without saving anchors or invoking runtime fallback", async () => {
+  const { engine, db, runtime } = setup({
+    ...cfg,
+    maxBatches: 1,
+    maxQuestionsPerBatch: 4,
+    minReclaimedTokens: 4000,
+  });
+  runtime.decisions = undefined;
+  const many = [
+    ...Array.from({ length: 400 }, (_, i) => ({
+      id: "t" + i,
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "timer-" + i,
+        timestamp: i,
+        toolName: "read",
+        content: [{ type: "text", text: "z".repeat(2000) }],
+      },
+    })),
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(many);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("host-fallback-timeout")), 0);
+  fallback.mockClear();
+  try {
+    await expect(
+      engine.compact({ ...params, tokenBudget: 200_000, abortSignal: ac.signal }),
+    ).rejects.toThrow("host-fallback-timeout");
+  } finally {
+    clearTimeout(timer);
+  }
+  expect(db.size).toBe(0);
+  expect(fallback).not.toHaveBeenCalled();
+});
