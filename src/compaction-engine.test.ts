@@ -5,7 +5,8 @@ import {
   getSessionEntryAsync,
 } from "openclaw/plugin-sdk/session-store-runtime";
 import { FALLBACK_COMPACTION_INSTRUCTIONS, SelectiveCompactor } from "./compaction-engine.js";
-import { CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
+import { formatCompactionRecallHint } from "./compaction-projection.js";
+import { CompactionStore, MAX_STATE_BYTES, type CompactionStateV1 } from "./compaction-state.js";
 import { scoreCandidates } from "./compaction-decisions.js";
 import type { Candidate } from "./compaction-candidates.js";
 import { parseConfig } from "./config.js";
@@ -433,4 +434,221 @@ it("does not truncate deterministic degradation by the Decision API candidate ca
   expect(prunedCount).toBeGreaterThan(2);
   expect(Object.keys(db.get("sid")!.prunedToolResults).length).toBe(prunedCount);
   expect(db.get("sid")!.prunedToolResults["old-call-0"]).toBeDefined();
+});
+
+it("keeps fitting shrinking subsets when small candidates would grow under projection (1x8 Decision)", async () => {
+  const longKey = "agent:main:discord:channel:" + "k".repeat(120);
+  const smallGrowing = Array.from({ length: 20 }, (_, i) => ({
+    id: "g" + i,
+    type: "message",
+    message: {
+      role: "toolResult",
+      toolCallId: "grow-" + i,
+      timestamp: i,
+      toolName: "read",
+      content: [{ type: "text", text: "g".repeat(200) }],
+    },
+  }));
+  const largeShrinking = Array.from({ length: 2 }, (_, i) => ({
+    id: "s" + i,
+    type: "message",
+    message: {
+      role: "toolResult",
+      toolCallId: "shrink-" + i,
+      timestamp: 100 + i,
+      toolName: "read",
+      content: [{ type: "text", text: "L".repeat(2400) }],
+    },
+  }));
+  const transcript = [
+    ...smallGrowing,
+    ...largeShrinking,
+    { id: "tail-u", type: "message", message: { role: "user", content: "recent ".repeat(150) } },
+    { id: "tail-a", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(transcript);
+  // Raw tokens ~ 20*50 + 2*600 + 263 = 2463.
+  // Pruning only the 2 large results saves ~1070 tokens -> ~1393 tokens.
+  // Pruning all 22 (including 20 growing stubs that each add ~70 chars) yields ~1743 tokens.
+  // With targetTokens = floor(2050 * 0.75) = 1537, pruning ALL 22 misses 1537, while pruning
+  // the 2 large shrinking results fits!
+  const mixCfg = {
+    ...cfg,
+    maxBatches: 1,
+    maxQuestionsPerBatch: 8,
+    minCandidateChars: 200,
+    minReclaimedTokens: 400,
+  };
+  const { engine, evaluate } = setup(mixCfg);
+  evaluate.mockImplementation(async (batch) => ({
+    status: "ok",
+    result: {
+      model: "fixture",
+      answers: Object.fromEntries(
+        Object.entries(batch.questions).map(([k, q]) => [
+          k,
+          {
+            type: "boolean",
+            probabilityTrue:
+              (q.instructions as { originalChars: number }).originalChars >= 2000 ? 0.1 : 0.9,
+          },
+        ]),
+      ),
+    },
+  }));
+  const selectiveRes = await engine.compact({
+    ...params,
+    sessionKey: longKey,
+    tokenBudget: 2050,
+  });
+  expect(selectiveRes.reason).toBe("jev-selective");
+  expect(evaluate).toHaveBeenCalledTimes(1);
+  expect(fallback).not.toHaveBeenCalled();
+
+  // With Decision unavailable, deterministic fallback skips all 20 growing small results and
+  // projects only the 2 shrinking large results to converge.
+  const noDecision = setup(mixCfg);
+  noDecision.runtime.decisions = undefined;
+  const degradedRes = await noDecision.engine.compact({
+    ...params,
+    sessionKey: longKey,
+    tokenBudget: 2050,
+  });
+  expect(degradedRes.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(noDecision.db.get("sid")!.prunedToolResults).sort()).toEqual([
+    "shrink-0",
+    "shrink-1",
+  ]);
+  expect(fallback).not.toHaveBeenCalled();
+});
+
+it("reserves conservative recall-hint tokens for native compaction summaries in jev-already-bounded and target convergence", async () => {
+  const nativeSummary = "S".repeat(400); // 100 native tokens
+  const hint = formatCompactionRecallHint(params.sessionKey);
+  const augmentedTokens = Math.ceil(`${nativeSummary}\n\n${hint}`.length / 4);
+  const nativeTokens = Math.ceil(nativeSummary.length / 4);
+  expect(augmentedTokens).toBeGreaterThan(nativeTokens);
+
+  const summaryEvents = [
+    { id: "c0", type: "compaction", summary: nativeSummary, firstKeptEntryId: "e0" },
+    ...rows(),
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(summaryEvents);
+
+  // First compact selectively to get a bounded baseline with saved anchors.
+  const { engine, db, evaluate } = setup();
+  const initial = await engine.compact({ ...params, tokenBudget: 20_000 });
+  expect(initial.reason).toBe("jev-selective");
+  const afterWithHint = initial.result!.tokensAfter!;
+  const afterWithoutHint = afterWithHint - (augmentedTokens - nativeTokens);
+
+  // Choose targetTokens strictly between afterWithoutHint and afterWithHint:
+  // without recall-hint accounting it would falsely report jev-already-bounded.
+  const boundaryTarget = Math.floor((afterWithoutHint + afterWithHint) / 2);
+  const boundaryBudget = Math.ceil((boundaryTarget + 0.5) / cfg.targetUtilizationRatio);
+  expect(Math.floor(boundaryBudget * cfg.targetUtilizationRatio)).toBeLessThan(afterWithHint);
+  expect(Math.floor(boundaryBudget * cfg.targetUtilizationRatio)).toBeGreaterThan(afterWithoutHint);
+
+  evaluate.mockClear();
+  const boundedCheck = await engine.compact({ ...params, tokenBudget: boundaryBudget });
+  expect(boundedCheck.reason).not.toBe("jev-already-bounded");
+
+  // Also test target convergence when no further shrinking can fit under augmentedTokens:
+  // remove all bulky tool results except one whose pruned total fits without hint but exceeds with hint.
+  const tightEvents = [
+    { id: "c0", type: "compaction", summary: nativeSummary, firstKeptEntryId: "e0" },
+    {
+      id: "e0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "only",
+        timestamp: 1,
+        toolName: "read",
+        content: [{ type: "text", text: "a".repeat(2400) }],
+      },
+    },
+    { id: "e1", type: "message", message: { role: "user", content: "recent ".repeat(200) } },
+    { id: "e2", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(tightEvents);
+  const tight = setup({ ...cfg, minReclaimedTokens: 100 });
+  // Pruned e0 stub (~155 chars) + tail (~1402 chars) => ~390 message tokens.
+  // Without hint: 100 + 390 = 490. With hint: ~152 + 390 = 542.
+  // Pick target = 515 (budget = 687) -> fits without hint, exceeds with hint -> must delegate!
+  fallback.mockClear();
+  const delegated = await tight.engine.compact({ ...params, tokenBudget: 687 });
+  expect(delegated.compacted).toBe(true);
+  expect(fallback).toHaveBeenCalledTimes(1);
+  expect(tight.db.size).toBe(0);
+  void db;
+});
+
+it("bounds uncapped deterministic fallback to 56 KiB durable state and honors cancellation", async () => {
+  // 1) Large candidate list (>350 bulky results): deterministic fallback converges in O(N) within 56 KiB.
+  const large = setup({ ...cfg, maxBatches: 1, maxQuestionsPerBatch: 4, minReclaimedTokens: 4000 });
+  large.runtime.decisions = undefined;
+  const many = [
+    ...Array.from({ length: 350 }, (_, i) => ({
+      id: "m" + i,
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "bulk-" + i,
+        timestamp: i,
+        toolName: "read",
+        content: [{ type: "text", text: "z".repeat(2000) }],
+      },
+    })),
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(many);
+  const largeRes = await large.engine.compact({ ...params, tokenBudget: 200_000 });
+  expect(largeRes.reason).toBe("jev-deterministic-fallback");
+  expect(Buffer.byteLength(JSON.stringify(large.db.get("sid")))).toBeLessThanOrEqual(
+    MAX_STATE_BYTES,
+  );
+  expect(fallback).not.toHaveBeenCalled();
+
+  // 2) Durable 56 KiB cap prevents fitting enough anchors to converge -> delegates to runtime without saving.
+  const capped = setup({ ...cfg, minReclaimedTokens: 1000 });
+  capped.runtime.decisions = undefined;
+  const giantId = "x".repeat(5600);
+  const oversize = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: `e${i}-${giantId}`,
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "ov-" + i,
+        timestamp: i,
+        toolName: "read",
+        content: [{ type: "text", text: "q".repeat(24_000) }],
+      },
+    })),
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(oversize);
+  fallback.mockClear();
+  // 12 * 24,000 chars (~72,000 tokens); each 5600-char-ID anchor shrinks by ~4,550 tokens.
+  // Meeting targetTokens=18,750 (tokenBudget=25,000) needs >=11 anchors, which exceeds 56 KiB (>61 KiB).
+  const cappedRes = await capped.engine.compact({ ...params, tokenBudget: 25_000 });
+  expect(cappedRes.compacted).toBe(true);
+  expect(fallback).toHaveBeenCalledTimes(1);
+  expect(capped.db.size).toBe(0);
+
+  // 3) Cancellation during deterministic fallback aborts cleanly without fallback delegation.
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(rows());
+  const ac = new AbortController();
+  const cancelling = setup(cfg);
+  cancelling.evaluate.mockImplementationOnce(async () => {
+    ac.abort();
+    throw new Error("aborted");
+  });
+  fallback.mockClear();
+  await expect(cancelling.engine.compact({ ...params, abortSignal: ac.signal })).rejects.toThrow();
+  expect(fallback).not.toHaveBeenCalled();
+  expect(cancelling.db.size).toBe(0);
 });

@@ -1,6 +1,6 @@
 import { delegateCompactionToRuntime, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { getSessionEntryAsync } from "openclaw/plugin-sdk/session-store-runtime";
-import { estimateTokens } from "./envelope.js";
+import { contentBlockChars, estimateTokens, messageTextChars } from "./envelope.js";
 import type { CompactionConfig } from "./config.js";
 import {
   protectedSplit,
@@ -9,9 +9,20 @@ import {
   type Candidate,
 } from "./compaction-candidates.js";
 import { scoreCandidates } from "./compaction-decisions.js";
-import { createFingerprintCache, projectCompactedMessages } from "./compaction-projection.js";
+import {
+  COMPACTION_RECALL_HINT_MARKER,
+  createFingerprintCache,
+  formatCompactionRecallHint,
+  isToolCall,
+  projectCompactedMessages,
+  type Fields,
+} from "./compaction-projection.js";
 import { readWindow, refreshAnchors } from "./compaction-transcript.js";
-import { type CompactionStore, type CompactionStateV1 } from "./compaction-state.js";
+import {
+  MAX_STATE_BYTES,
+  type CompactionStore,
+  type CompactionStateV1,
+} from "./compaction-state.js";
 
 type Params = Parameters<typeof delegateCompactionToRuntime>[0];
 export const FALLBACK_COMPACTION_INSTRUCTIONS =
@@ -136,7 +147,21 @@ export class SelectiveCompactor {
     const fingerprintCache = createFingerprintCache();
     const projection = { ...p, replayAccounting: true, fingerprintCache };
     const projected = projectCompactedMessages(raw, state, projection);
-    const tokensBefore = window.compactionSummaryTokens + estimateTokens(projected);
+    // Reserve the possible recall-hint delta conservatively for native compaction summaries
+    // because tool availability (sessions_history) is unknown at compaction time.
+    const compactionSummaryTokens = (() => {
+      const summary = window.compactionSummary;
+      if (summary === undefined) return window.compactionSummaryTokens;
+      if (!p.sessionKey || summary.includes(COMPACTION_RECALL_HINT_MARKER)) {
+        return Math.ceil(summary.length / 4);
+      }
+      const hint = formatCompactionRecallHint(p.sessionKey);
+      const augmented = summary.trim().length > 0 ? `${summary.trimEnd()}\n\n${hint}` : hint;
+      return Math.ceil(augmented.length / 4);
+    })();
+    let baseChars = 0;
+    for (const msg of projected) baseChars += messageTextChars(msg);
+    const tokensBefore = compactionSummaryTokens + Math.ceil(baseChars / 4);
     const budget = p.tokenBudget ?? p.runtimeSettings?.limits?.promptTokenBudget;
     const targetTokens =
       budget == null ? undefined : Math.floor(budget * cfg.targetUtilizationRatio);
@@ -172,19 +197,69 @@ export class SelectiveCompactor {
     if (!allUnits.length) return;
     const boundary = window.messages[split].entryId;
     const count = (s: CompactionStateV1) =>
-      window.compactionSummaryTokens + estimateTokens(projectCompactedMessages(raw, s, projection));
+      compactionSummaryTokens + estimateTokens(projectCompactedMessages(raw, s, projection));
     const meetsGoal = (reclaimed: number, tokensAfter: number) =>
       reclaimed >= (manual ? 1 : cfg.minReclaimedTokens) &&
       (manual || reclaimed / Math.max(1, tokensBefore) >= cfg.minReclaimedRatio) &&
       (targetTokens === undefined || tokensAfter <= targetTokens);
-    const optimisticAll = count(addAnchors(state, allUnits, boundary, now));
+    // Precompute replay-safe per-candidate net char savings in a single O(N) pass so neither
+    // the upper-bound gate nor deterministic fallback is misled by growing small stubs or
+    // repeated full-window reprojections.
+    const projectedAll = projectCompactedMessages(
+      raw,
+      addAnchors(state, allUnits, boundary, now),
+      projection,
+    );
+    const callSavingsChars = new Map<string, number>();
+    const resultSavingsChars = new Map<string, number>();
+    for (let i = 0; i < projected.length; i++) {
+      p.abortSignal?.throwIfAborted();
+      const beforeMsg = projected[i];
+      const afterMsg = projectedAll[i];
+      if (beforeMsg === afterMsg) continue;
+      const m = beforeMsg as unknown as Fields;
+      if ((m.role === "tool" || m.role === "toolResult") && typeof m.toolCallId === "string") {
+        resultSavingsChars.set(
+          m.toolCallId,
+          messageTextChars(beforeMsg) - messageTextChars(afterMsg),
+        );
+      } else if (
+        m.role === "assistant" &&
+        Array.isArray(m.content) &&
+        Array.isArray((afterMsg as unknown as Fields).content)
+      ) {
+        const afterBlocks = (afterMsg as unknown as Fields).content as unknown[];
+        for (let j = 0; j < m.content.length; j++) {
+          const beforeBlock = m.content[j];
+          const afterBlock = afterBlocks[j];
+          if (beforeBlock !== afterBlock && isToolCall(beforeBlock)) {
+            callSavingsChars.set(
+              beforeBlock.id,
+              contentBlockChars(beforeBlock) - contentBlockChars(afterBlock),
+            );
+          }
+        }
+      }
+    }
+    const maxPositiveSavingsChars = (units: readonly Candidate[]) => {
+      let total = 0;
+      for (const u of units) {
+        const callDelta = u.call ? (callSavingsChars.get(u.id) ?? 0) : 0;
+        const resultDelta = u.result ? (resultSavingsChars.get(u.id) ?? 0) : 0;
+        const net = callDelta + resultDelta;
+        if (net > 0) total += net;
+      }
+      return total;
+    };
+    const optimisticTokensFor = (units: readonly Candidate[]) =>
+      compactionSummaryTokens +
+      Math.ceil(Math.max(0, baseChars - maxPositiveSavingsChars(units)) / 4);
+    const optimisticAll = optimisticTokensFor(allUnits);
     if (!meetsGoal(tokensBefore - optimisticAll, optimisticAll)) return;
     const decisionCap = Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch);
     const decisionUnits = allUnits.slice(0, decisionCap);
     const optimisticDecision =
-      decisionUnits.length === allUnits.length
-        ? optimisticAll
-        : count(addAnchors(state, decisionUnits, boundary, now));
+      decisionUnits.length === allUnits.length ? optimisticAll : optimisticTokensFor(decisionUnits);
     const persistRevision = async (next: CompactionStateV1) => {
       if (!(await this.store.save(next, p.abortSignal, assertEnabled))) return false;
       if (!this.getConfig().enabled) {
@@ -268,10 +343,13 @@ export class SelectiveCompactor {
       fallbackCause = "decision_missing";
     }
     // Safe deterministic degradation: preserve conversation text, protected tail, and tool-call
-    // arguments; project only the oldest bulky tool results outside the protected window until
-    // the reclaim/budget target is met. Never truncate by the Decision API candidate cap.
-    const resultOnlyUnits: Candidate[] = allUnits
-      .filter((u): u is Candidate & { result: NonNullable<Candidate["result"]> } => !!u.result)
+    // arguments; scan oldest-first over strictly shrinking tool results within the 56 KiB durable
+    // state limit in O(N) while honoring abortSignal, then verify once with count() before saving.
+    const resultOnlyUnits: Array<Candidate & { savedChars: number }> = allUnits
+      .filter((u): u is Candidate & { result: NonNullable<Candidate["result"]> } => {
+        if (!u.result) return false;
+        return (resultSavingsChars.get(u.id) ?? 0) > 0;
+      })
       .sort(
         (a, b) =>
           (a.resultOrder ?? Infinity) - (b.resultOrder ?? Infinity) ||
@@ -284,22 +362,50 @@ export class SelectiveCompactor {
         resultOrder: u.resultOrder,
         preview: u.preview,
         chars: u.result.originalChars,
+        savedChars: resultSavingsChars.get(u.id) ?? 0,
       }));
     if (!resultOnlyUnits.length) return;
+    const baseStateForSize = {
+      ...state,
+      revision: state.revision + 1,
+      updatedAtMs: now,
+      boundaryEntryId: boundary,
+      prunedToolCalls: { ...state.prunedToolCalls },
+      prunedToolResults: { ...state.prunedToolResults },
+    };
+    let stateBytes = Buffer.byteLength(JSON.stringify(baseStateForSize));
+    if (stateBytes > MAX_STATE_BYTES) return;
+    let hasResultEntries = Object.keys(state.prunedToolResults).length > 0;
     const degraded: Candidate[] = [];
-    let degradedState = state;
-    let degradedTokensAfter = tokensBefore;
+    let savedChars = 0;
     let converged = false;
     for (const unit of resultOnlyUnits) {
+      p.abortSignal?.throwIfAborted();
+      const entryBytes =
+        (hasResultEntries ? 1 : 0) +
+        Buffer.byteLength(JSON.stringify(unit.id)) +
+        1 +
+        Buffer.byteLength(JSON.stringify(unit.result));
+      if (stateBytes + entryBytes > MAX_STATE_BYTES) {
+        if (stateBytes + 120 > MAX_STATE_BYTES) break;
+        continue;
+      }
+      stateBytes += entryBytes;
+      hasResultEntries = true;
       degraded.push(unit);
-      degradedState = addAnchors(state, degraded, boundary, now);
-      degradedTokensAfter = count(degradedState);
-      if (meetsGoal(tokensBefore - degradedTokensAfter, degradedTokensAfter)) {
+      savedChars += unit.savedChars;
+      const estTokensAfter =
+        compactionSummaryTokens + Math.ceil(Math.max(0, baseChars - savedChars) / 4);
+      if (meetsGoal(tokensBefore - estTokensAfter, estTokensAfter)) {
         converged = true;
         break;
       }
     }
+    p.abortSignal?.throwIfAborted();
     if (!converged || !this.getConfig().enabled) return;
+    const degradedState = addAnchors(state, degraded, boundary, now);
+    const degradedTokensAfter = count(degradedState);
+    if (!meetsGoal(tokensBefore - degradedTokensAfter, degradedTokensAfter)) return;
     if (!(await persistRevision(degradedState))) return;
     return {
       ok: true,

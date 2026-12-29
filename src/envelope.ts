@@ -87,20 +87,28 @@ export function buildEnvelope(
   return { message, truncated };
 }
 
+export function contentBlockChars(block: unknown): number {
+  if (!block || typeof block !== "object") return 0;
+  const b = block as { type?: unknown; text?: unknown };
+  if (b.type === "text" && typeof b.text === "string") return b.text.length;
+  if (b.type === "image") return 0;
+  return JSON.stringify(block).length;
+}
+
+export function messageTextChars(msg: AgentMessage): number {
+  // Count structured tool arguments/results as well as text. Image bytes are not text tokens.
+  if (!("content" in msg)) {
+    return "summary" in msg && typeof msg.summary === "string" ? msg.summary.length : 0;
+  }
+  if (typeof msg.content === "string") return msg.content.length;
+  if (!Array.isArray(msg.content)) return 0;
+  let chars = 0;
+  for (const block of msg.content) chars += contentBlockChars(block);
+  return chars;
+}
+
 export function estimateTokens(messages: readonly AgentMessage[]): number {
   let chars = 0;
-  for (const msg of messages) {
-    // Count structured tool arguments/results as well as text. Image bytes are not text tokens.
-    if (!("content" in msg)) {
-      if ("summary" in msg && typeof msg.summary === "string") chars += msg.summary.length;
-      continue;
-    }
-    if (typeof msg.content === "string") chars += msg.content.length;
-    else if (Array.isArray(msg.content))
-      for (const block of msg.content) {
-        if (block.type === "text") chars += block.text.length;
-        else if (block.type !== "image") chars += JSON.stringify(block).length;
-      }
-  }
+  for (const msg of messages) chars += messageTextChars(msg);
   return Math.ceil(chars / 4);
 }
