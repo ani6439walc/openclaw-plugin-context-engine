@@ -4,6 +4,7 @@ import { estimateTokens, isEnvelopeMessage } from "./envelope.js";
 import {
   argsField,
   isToolCall,
+  record,
   visibleText,
   replayFingerprint,
   safeToolName,
@@ -43,8 +44,71 @@ export interface Candidate {
   call?: PrunedAnchorRecord;
   result?: PrunedAnchorRecord;
   resultOrder?: number;
+  skillRefPath?: string;
+  isLatestSkillRef?: boolean;
   preview: string;
   chars: number;
+}
+const PATH_KEYS = ["path", "file_path", "filePath", "target_file", "targetFile"] as const;
+
+export function canonicalizeSkillRefPath(rawPath: unknown): string | undefined {
+  if (typeof rawPath !== "string") return undefined;
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes("://")) return undefined;
+  if (trimmed.endsWith("/") || trimmed.endsWith("\\")) return undefined;
+  const rawSegments = trimmed.replace(/\\/g, "/").split("/");
+  const segments: string[] = [];
+  for (const seg of rawSegments) {
+    if (seg === "..") return undefined;
+    if (!seg || seg === ".") continue;
+    segments.push(seg);
+  }
+  for (let i = segments.length - 1; i >= 0; i--) {
+    if (segments[i] !== "skills") continue;
+    const rest = segments.slice(i);
+    if (rest.length === 3 && rest[1] && rest[2] === "SKILL.md") {
+      return `skills/${rest[1]}/SKILL.md`;
+    }
+    if (rest.length >= 4 && rest[1] && rest[2] === "references") {
+      return `skills/${rest[1]}/references/${rest.slice(3).join("/")}`;
+    }
+  }
+  return undefined;
+}
+function firstPathString(obj: unknown): string | undefined {
+  if (!record(obj)) return undefined;
+  for (const key of PATH_KEYS) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return undefined;
+}
+function parseCallArgs(block: Fields): unknown {
+  const raw = block[argsField(block)];
+  if (record(raw)) return raw;
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+function extractReadSkillRefPath(message: Fields, pairedCall?: Fields): string | undefined {
+  if (message.isError === true) return undefined;
+  const toolName =
+    typeof message.toolName === "string" && message.toolName.trim()
+      ? safeToolName(message.toolName)
+      : pairedCall && typeof pairedCall.name === "string" && pairedCall.name.trim()
+        ? safeToolName(pairedCall.name)
+        : "";
+  if (toolName.toLowerCase() !== "read") return undefined;
+  const rawPath =
+    (pairedCall ? firstPathString(parseCallArgs(pairedCall)) : undefined) ??
+    firstPathString(message.details) ??
+    firstPathString(message);
+  return canonicalizeSkillRefPath(rawPath);
 }
 function preview(s: string, max: number) {
   if (s.length <= max) return s;
@@ -61,8 +125,35 @@ export function candidates(
   now: number,
   fingerprintCache?: FingerprintCache,
   limit = Math.min(256, cfg.maxBatches * cfg.maxQuestionsPerBatch),
+  protectedMessages: readonly ActiveMessage[] = [],
 ) {
   const units = new Map<string, Candidate>();
+  const callsById = new Map<string, Fields>();
+  for (const { message } of older) {
+    const m = message as unknown as Fields;
+    if (m.role === "assistant" && Array.isArray(m.content)) {
+      for (const b of m.content) if (isToolCall(b)) callsById.set(b.id, b);
+    }
+  }
+  for (const { message } of protectedMessages) {
+    const m = message as unknown as Fields;
+    if (m.role === "assistant" && Array.isArray(m.content)) {
+      for (const b of m.content) if (isToolCall(b)) callsById.set(b.id, b);
+    }
+  }
+  const protectedSkillRefPaths = new Set<string>();
+  for (const { message } of protectedMessages) {
+    const m = message as unknown as Fields;
+    if (
+      (m.role === "toolResult" || m.role === "tool") &&
+      typeof m.toolCallId === "string" &&
+      !Object.hasOwn(state.prunedToolResults, m.toolCallId)
+    ) {
+      const skillRefPath = extractReadSkillRefPath(m, callsById.get(m.toolCallId));
+      if (skillRefPath) protectedSkillRefPaths.add(skillRefPath);
+    }
+  }
+  const latestOlderSkillRefOrder = new Map<string, number>();
   function add(
     side: "call" | "result",
     id: string,
@@ -72,6 +163,7 @@ export function candidates(
     message: Fields,
     block?: Fields,
     order?: number,
+    skillRefPath?: string,
   ) {
     if (body.length < cfg.minCandidateChars || !entryId || !id.trim()) return;
     const unit =
@@ -90,7 +182,10 @@ export function candidates(
       prunedAtMs: now,
       replayFingerprint: replayFingerprint(message, block, fingerprintCache),
     };
-    if (side === "result" && order !== undefined) unit.resultOrder = order;
+    if (side === "result") {
+      if (order !== undefined) unit.resultOrder = order;
+      if (skillRefPath) unit.skillRefPath = skillRefPath;
+    }
     unit.chars += body.length;
     unit.preview = preview(
       [unit.preview, preview(body, cfg.previewChars)].filter(Boolean).join("\n"),
@@ -105,8 +200,21 @@ export function candidates(
       (m.role === "toolResult" || m.role === "tool") &&
       typeof m.toolCallId === "string" &&
       !Object.hasOwn(state.prunedToolResults, m.toolCallId)
-    )
-      add("result", m.toolCallId, entryId, m.toolName, visibleText(m.content), m, undefined, order);
+    ) {
+      const skillRefPath = extractReadSkillRefPath(m, callsById.get(m.toolCallId));
+      if (skillRefPath) latestOlderSkillRefOrder.set(skillRefPath, order);
+      add(
+        "result",
+        m.toolCallId,
+        entryId,
+        m.toolName,
+        visibleText(m.content),
+        m,
+        undefined,
+        order,
+        skillRefPath,
+      );
+    }
     if (
       !cfg.pruneToolCallArgs ||
       m.role !== "assistant" ||
@@ -118,6 +226,13 @@ export function candidates(
       if (!isToolCall(b) || "thoughtSignature" in b || Object.hasOwn(state.prunedToolCalls, b.id))
         continue;
       add("call", b.id, entryId, b.name, JSON.stringify(b[argsField(b)]) ?? "", m, b);
+    }
+  }
+  for (const unit of units.values()) {
+    if (unit.skillRefPath && unit.result && unit.resultOrder !== undefined) {
+      unit.isLatestSkillRef =
+        !protectedSkillRefPaths.has(unit.skillRefPath) &&
+        latestOlderSkillRefOrder.get(unit.skillRefPath) === unit.resultOrder;
     }
   }
   const sorted = [...units.values()].sort((a, b) => b.chars - a.chars);

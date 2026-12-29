@@ -7,8 +7,8 @@ import {
 import { FALLBACK_COMPACTION_INSTRUCTIONS, SelectiveCompactor } from "./compaction-engine.js";
 import { formatCompactionRecallHint } from "./compaction-projection.js";
 import { CompactionStore, MAX_STATE_BYTES, type CompactionStateV1 } from "./compaction-state.js";
-import { scoreCandidates } from "./compaction-decisions.js";
-import type { Candidate } from "./compaction-candidates.js";
+import { DECISION_INSTRUCTION, scoreCandidates } from "./compaction-decisions.js";
+import { canonicalizeSkillRefPath, type Candidate } from "./compaction-candidates.js";
 import { parseConfig } from "./config.js";
 import type { DecisionBatch, DecisionRuntimeV1 } from "openclaw/plugin-sdk/decisions";
 vi.mock("openclaw/plugin-sdk/core", async (importOriginal) => ({
@@ -818,4 +818,452 @@ it("observes a host timer abort mid-fallback without saving anchors or invoking 
   }
   expect(db.size).toBe(0);
   expect(fallback).not.toHaveBeenCalled();
+});
+
+it("includes BT-L1 skill/reference scoring guidance and per-item path metadata in Decision batches", async () => {
+  // Pure-ASCII, concise BT-L1 rule, zero hardcoded persona names, no blind allowlist.
+  expect(DECISION_INSTRUCTION).toMatch(/^[\x20-\x7e]+$/);
+  expect(DECISION_INSTRUCTION).toContain("skills/*/SKILL.md");
+  expect(DECISION_INSTRUCTION).toContain("skills/*/references/*");
+  expect(DECISION_INSTRUCTION).toContain("context/tone/task");
+  expect(DECISION_INSTRUCTION).toContain("latest 1");
+  expect(DECISION_INSTRUCTION).toContain("unrelated domain");
+  expect(DECISION_INSTRUCTION.toLowerCase()).not.toMatch(/ani|yumi|muse|grok|persona/);
+
+  const captured: DecisionBatch[] = [];
+  const { engine, evaluate } = setup();
+  evaluate.mockImplementation(async (batch) => {
+    captured.push(batch);
+    return answers(batch, 0);
+  });
+  const transcript = [
+    {
+      id: "c0",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 1,
+        content: [
+          {
+            type: "toolCall",
+            id: "dup-old",
+            name: "read",
+            arguments: { path: "skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "dup-new",
+            name: "read",
+            arguments: { file_path: "/home/wei/.openclaw/workspace/skills/alpha/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "gen-0",
+            name: "exec",
+            arguments: { command: "cat log.txt" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "dup-old",
+        timestamp: 2,
+        toolName: "read",
+        content: [{ type: "text", text: "S".repeat(3000) }],
+      },
+    },
+    {
+      id: "r1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "dup-new",
+        timestamp: 3,
+        toolName: "read",
+        content: [{ type: "text", text: "S".repeat(3000) }],
+      },
+    },
+    {
+      id: "r2",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "gen-0",
+        timestamp: 4,
+        toolName: "exec",
+        content: [{ type: "text", text: "L".repeat(3000) }],
+      },
+    },
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(200) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(transcript);
+  const res = await engine.compact({ ...params, tokenBudget: 4000 });
+  expect(res.reason).toBe("jev-selective");
+  expect(captured).toHaveLength(1);
+  expect((captured[0].state as { instruction: string }).instruction).toBe(DECISION_INSTRUCTION);
+  const qInstructions = Object.values(captured[0].questions).map(
+    (q) => q.instructions as Record<string, unknown>,
+  );
+  expect(qInstructions).toContainEqual(
+    expect.objectContaining({
+      tool: "read",
+      path: "skills/alpha/SKILL.md",
+      latestForPath: false,
+    }),
+  );
+  expect(qInstructions).toContainEqual(
+    expect.objectContaining({
+      tool: "read",
+      path: "skills/alpha/SKILL.md",
+      latestForPath: true,
+    }),
+  );
+  const execQ = qInstructions.find((q) => q.tool === "exec");
+  expect(execQ).toBeDefined();
+  expect(execQ).not.toHaveProperty("path");
+  expect(execQ).not.toHaveProperty("latestForPath");
+});
+
+it("defers latest-1 skill/reference reads after general outputs and older duplicates in deterministic fallback", async () => {
+  const makePair = (
+    idx: number,
+    id: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    bodyChar: string,
+  ) => [
+    {
+      id: `c-${idx}`,
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: idx * 2,
+        content: [{ type: "toolCall", id, name: toolName, arguments: args }],
+      },
+    },
+    {
+      id: `r-${idx}`,
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: id,
+        timestamp: idx * 2 + 1,
+        toolName,
+        content: [{ type: "text", text: bodyChar.repeat(3200) }],
+      },
+    },
+  ];
+  // Chronological order (oldest -> newest):
+  // 0: skill-a-old (older duplicate of skills/alpha/SKILL.md -> normal tier)
+  // 1: skill-ref-latest (latest of skills/beta/references/guide.md -> deferred tier)
+  // 2: skill-a-latest (latest of skills/alpha/SKILL.md via absolute path -> deferred tier)
+  // 3: gen-exec (general exec output -> normal tier)
+  // 4: gen-read (general non-skill read -> normal tier)
+  const transcript = [
+    ...makePair(0, "skill-a-old", "read", { path: "skills/alpha/SKILL.md" }, "A"),
+    ...makePair(
+      1,
+      "skill-ref-latest",
+      "read",
+      { target_file: "skills/beta/references/guide.md" },
+      "B",
+    ),
+    ...makePair(
+      2,
+      "skill-a-latest",
+      "read",
+      { file_path: "/home/wei/.openclaw/workspace/skills/alpha/SKILL.md" },
+      "C",
+    ),
+    ...makePair(3, "gen-exec", "exec", { command: "journalctl -n 200" }, "D"),
+    ...makePair(4, "gen-read", "read", { path: "src/index.ts" }, "E"),
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(transcript);
+
+  // Each result is ~800 tokens (~760 net tokens saved). 5 results = ~4000 tokens + ~700 tail = ~4700.
+  // With minReclaimedTokens = 1800 and tokenBudget = 3600 (target = 2700):
+  // Pruning the 3 normal-tier results (skill-a-old, gen-exec, gen-read) saves ~2280 tokens -> ~2420 <= 2700.
+  // Both latest-1 skill/ref reads (skill-ref-latest, skill-a-latest) MUST stay verbatim!
+  const { engine, db, runtime } = setup({
+    ...cfg,
+    minReclaimedTokens: 1800,
+    minReclaimedRatio: 0.1,
+  });
+  runtime.decisions = undefined;
+  const res = await engine.compact({ ...params, tokenBudget: 3600 });
+  expect(res.reason).toBe("jev-deterministic-fallback");
+  const prunedIds = Object.keys(db.get("sid")!.prunedToolResults).sort();
+  expect(prunedIds).toEqual(["gen-exec", "gen-read", "skill-a-old"]);
+  expect(db.get("sid")!.prunedToolResults["skill-a-latest"]).toBeUndefined();
+  expect(db.get("sid")!.prunedToolResults["skill-ref-latest"]).toBeUndefined();
+
+  // Now tighten tokenBudget = 2400 (target = 1800) so normal-tier alone (~2420 tokens) is insufficient:
+  // deterministic fallback MUST continue into deferred tier oldest-first, compacting skill-ref-latest
+  // (order 1) before skill-a-latest (order 2).
+  const tighter = setup({
+    ...cfg,
+    minReclaimedTokens: 1800,
+    minReclaimedRatio: 0.1,
+  });
+  tighter.runtime.decisions = undefined;
+  const tighterRes = await tighter.engine.compact({ ...params, tokenBudget: 2400 });
+  expect(tighterRes.reason).toBe("jev-deterministic-fallback");
+  const tighterPruned = Object.keys(tighter.db.get("sid")!.prunedToolResults).sort();
+  expect(tighterPruned).toEqual(["gen-exec", "gen-read", "skill-a-old", "skill-ref-latest"]);
+  expect(tighter.db.get("sid")!.prunedToolResults["skill-a-latest"]).toBeUndefined();
+});
+
+it("treats older skill read as duplicate when a newer read of the same path is in the protected tail", async () => {
+  const transcript = [
+    {
+      id: "c0",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 1,
+        content: [
+          {
+            type: "toolCall",
+            id: "old-skill",
+            name: "read",
+            arguments: { path: "skills/gamma/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "gen-later",
+            name: "exec",
+            arguments: { command: "ls -la" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r0",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "old-skill",
+        timestamp: 2,
+        toolName: "read",
+        content: [{ type: "text", text: "G".repeat(3200) }],
+      },
+    },
+    {
+      id: "r1",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "gen-later",
+        timestamp: 3,
+        toolName: "exec",
+        content: [{ type: "text", text: "X".repeat(3200) }],
+      },
+    },
+    // Protected tail contains a fresh read of the same canonical skill path.
+    {
+      id: "c-tail",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 4,
+        content: [
+          {
+            type: "toolCall",
+            id: "fresh-skill",
+            name: "read",
+            arguments: { path: "/abs/workspace/skills/gamma/SKILL.md" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r-tail",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "fresh-skill",
+        timestamp: 5,
+        toolName: "read",
+        content: [{ type: "text", text: "fresh ".repeat(200) }],
+      },
+    },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(transcript);
+  const { engine, db, runtime } = setup({
+    ...cfg,
+    minReclaimedTokens: 600,
+    minReclaimedRatio: 0.1,
+    minProtectedMessages: 2,
+  });
+  runtime.decisions = undefined;
+  // Reclaiming 1 result (~760 tokens) meets target -> since old-skill is a duplicate of fresh-skill
+  // in the protected tail, it stays in the normal tier and is compacted BEFORE gen-later!
+  const res = await engine.compact({ ...params, tokenBudget: 2400 });
+  expect(res.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(db.get("sid")!.prunedToolResults)).toEqual(["old-skill"]);
+});
+
+it("canonicalizes skill/reference paths safely and avoids false positives on traversal, malformed args, or non-read tools", async () => {
+  expect(canonicalizeSkillRefPath("skills/foo/SKILL.md")).toBe("skills/foo/SKILL.md");
+  expect(canonicalizeSkillRefPath("./skills//foo/./SKILL.md")).toBe("skills/foo/SKILL.md");
+  expect(canonicalizeSkillRefPath("/home/wei/.openclaw/workspace/skills/foo/SKILL.md")).toBe(
+    "skills/foo/SKILL.md",
+  );
+  expect(canonicalizeSkillRefPath("C:\\work\\skills\\foo\\references\\sub\\doc.md")).toBe(
+    "skills/foo/references/sub/doc.md",
+  );
+  expect(canonicalizeSkillRefPath("skills/foo/references/skills/notes.md")).toBe(
+    "skills/foo/references/skills/notes.md",
+  );
+  expect(canonicalizeSkillRefPath("/tmp/skills/outer/skills/inner/SKILL.md")).toBe(
+    "skills/inner/SKILL.md",
+  );
+
+  // Reject traversal, non-matching paths, directories, URLs, NUL bytes, non-strings.
+  for (const bad of [
+    "",
+    "   ",
+    null,
+    undefined,
+    123,
+    "../skills/foo/SKILL.md",
+    "skills/foo/../bar/SKILL.md",
+    "skills/foo/references/../../etc/passwd",
+    "skills/SKILL.md",
+    "skills/foo/README.md",
+    "skills/foo/sub/SKILL.md",
+    "skills/foo/references",
+    "skills/foo/references/",
+    "skills/foo/references/.",
+    "my-skills/foo/SKILL.md",
+    "skills/foo/SKILL.md/extra",
+    "https://example.com/skills/foo/SKILL.md",
+    "skills/foo/SKILL.md\0.txt",
+  ]) {
+    expect(canonicalizeSkillRefPath(bad)).toBeUndefined();
+  }
+
+  // Verify fallback does NOT defer: traversal path, non-read tool ("write"), malformed JSON args,
+  // or isError read; DOES defer valid toolResult metadata path when toolCall is absent.
+  const transcript = [
+    {
+      id: "c0",
+      type: "message",
+      message: {
+        role: "assistant",
+        timestamp: 1,
+        content: [
+          {
+            type: "toolCall",
+            id: "trav",
+            name: "read",
+            arguments: { path: "skills/foo/../bar/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "non-read",
+            name: "write",
+            arguments: { path: "skills/foo/SKILL.md" },
+          },
+          {
+            type: "toolCall",
+            id: "bad-json",
+            name: "read",
+            arguments: "{not-json",
+          },
+          {
+            type: "toolCall",
+            id: "err-read",
+            name: "read",
+            arguments: { path: "skills/err/SKILL.md" },
+          },
+        ],
+      },
+    },
+    {
+      id: "r-meta",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "meta-only-skill",
+        timestamp: 2,
+        toolName: "read",
+        details: { path: "skills/meta/references/guide.md" },
+        content: [{ type: "text", text: "M".repeat(3200) }],
+      },
+    },
+    {
+      id: "r-trav",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "trav",
+        timestamp: 3,
+        toolName: "read",
+        content: [{ type: "text", text: "T".repeat(3200) }],
+      },
+    },
+    {
+      id: "r-non-read",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "non-read",
+        timestamp: 4,
+        toolName: "write",
+        content: [{ type: "text", text: "W".repeat(3200) }],
+      },
+    },
+    {
+      id: "r-bad-json",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "bad-json",
+        timestamp: 5,
+        toolName: "read",
+        content: [{ type: "text", text: "J".repeat(3200) }],
+      },
+    },
+    {
+      id: "r-err",
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolCallId: "err-read",
+        timestamp: 6,
+        toolName: "read",
+        isError: true,
+        content: [{ type: "text", text: "E".repeat(3200) }],
+      },
+    },
+    { id: "tu", type: "message", message: { role: "user", content: "recent ".repeat(400) } },
+    { id: "ta", type: "message", message: { role: "assistant", content: "ok" } },
+  ];
+  vi.mocked(loadTranscriptEvents).mockResolvedValue(transcript);
+  const { engine, db, runtime } = setup({
+    ...cfg,
+    minReclaimedTokens: 2500,
+    minReclaimedRatio: 0.1,
+  });
+  runtime.decisions = undefined;
+  // 4 non-deferred results (trav, non-read, bad-json, err-read) save ~3040 tokens -> enough to converge
+  // (~4700 - 3040 = ~1660 <= 1800), while meta-only-skill (even though it is the oldest!) is deferred
+  // and stays verbatim!
+  const res = await engine.compact({ ...params, tokenBudget: 2400 });
+  expect(res.reason).toBe("jev-deterministic-fallback");
+  expect(Object.keys(db.get("sid")!.prunedToolResults).sort()).toEqual([
+    "bad-json",
+    "err-read",
+    "non-read",
+    "trav",
+  ]);
+  expect(db.get("sid")!.prunedToolResults["meta-only-skill"]).toBeUndefined();
 });
