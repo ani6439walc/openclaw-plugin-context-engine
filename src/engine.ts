@@ -23,6 +23,7 @@ import {
   ENVELOPE_OVERHEAD,
 } from "./envelope.js";
 import { modelGuidance } from "./model-guidance.js";
+import { prepareWorkspaceEnv } from "./workspace-env.js";
 import {
   hashTurnPrompt,
   type TurnContextAttemptRecord,
@@ -362,7 +363,10 @@ export class UnifiedContextEngine implements ContextEngine {
         return base;
       }
       const contributors = registered.filter((c) => !config.disabledContributors.includes(c.id));
-      if (contributors.length === 0) {
+      const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
+      const agentId =
+        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, sessionKey);
+      if (contributors.length === 0 && !config.workspaceEnv.enabled) {
         remember(null);
         return base;
       }
@@ -380,7 +384,7 @@ export class UnifiedContextEngine implements ContextEngine {
         assemblyId,
         sessionId,
         sessionKey,
-        agentId: agentIdOf(run, sessionKey),
+        agentId,
         prompt,
         messages,
         tokenBudget,
@@ -402,10 +406,31 @@ export class UnifiedContextEngine implements ContextEngine {
           }),
         );
         if (controller.signal.aborted) return base;
+        let workspaceText = "";
+        if (config.workspaceEnv.enabled) {
+          try {
+            workspaceText =
+              (await prepareWorkspaceEnv({
+                config: config.workspaceEnv,
+                agentId,
+                prompt,
+                messages,
+                signal: controller.signal,
+              })) ?? "";
+          } catch {
+            // Names-only context is optional. A bad path must not abort the turn.
+            workspaceText = "";
+          }
+        }
+        if (controller.signal.aborted) return base;
         const maxChars = Math.min(config.maxInjectedChars, headroom * 4);
         const blocks: string[] = [];
         const whole: Array<{ index: number; text: string }> = [];
         let used = ENVELOPE_OVERHEAD;
+        if (workspaceText) {
+          blocks.push(workspaceText);
+          used += workspaceText.length;
+        }
         const timings = outcomes.map((outcome, index) => {
           const contributorId = contributors[index].id;
           const { status, text, durationMs, atomic }: Prepared =

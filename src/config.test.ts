@@ -27,6 +27,13 @@ it("applies the manifest defaults without sharing mutable values", () => {
       enabled: false,
       profiles: { "grok-4.7": "grok", "muse-spark-1.3": "muse" },
     },
+    workspaceEnv: {
+      enabled: false,
+      envFiles: [],
+      credentialPaths: [],
+      includeComments: true,
+      maxCommentChars: 64,
+    },
     enabled: true,
     contributorTimeoutMs: 23000,
     totalTimeoutMs: 25000,
@@ -38,7 +45,11 @@ it("applies the manifest defaults without sharing mutable values", () => {
     debugPerfTiming: false,
   });
   config.disabledContributors.push("first");
+  config.workspaceEnv.envFiles.push("/tmp/a.env");
+  config.workspaceEnv.credentialPaths.push("/tmp/cred");
   expect(parseConfig().disabledContributors).toEqual([]);
+  expect(parseConfig().workspaceEnv.envFiles).toEqual([]);
+  expect(parseConfig().workspaceEnv.credentialPaths).toEqual([]);
 });
 it.each([
   { unknown: true },
@@ -68,6 +79,18 @@ it.each([
   { modelGuidance: { profiles: { "grok 4.7": "grok" } } },
   { modelGuidance: { profiles: { "grok-4.7": "claude" } } },
   { modelGuidance: { prompt: "text" } },
+  { workspaceEnv: null },
+  { workspaceEnv: { enabled: "yes" } },
+  { workspaceEnv: { unknown: true } },
+  { workspaceEnv: { envFiles: [1] } },
+  { workspaceEnv: { envFiles: [""] } },
+  { workspaceEnv: { credentialPaths: "x" } },
+  { workspaceEnv: { includeComments: "true" } },
+  { workspaceEnv: { maxCommentChars: 0 } },
+  { workspaceEnv: { maxCommentChars: 257 } },
+  { workspaceEnv: { maxCommentChars: 1.5 } },
+  { workspaceEnv: { agents: [] } },
+  { workspaceEnv: { agents: ["Main"] } },
 ])("rejects invalid configuration %j", (input) => {
   expect(() => parseConfig(input)).toThrow();
   expect(configSchema.safeParse!(input).success).toBe(false);
@@ -90,6 +113,28 @@ it("accepts boundary values and valid individual timeout overrides", () => {
     };
     expect(parseConfig(input)).toEqual({ ...parseConfig(), ...input });
   }
+  expect(
+    parseConfig({
+      workspaceEnv: {
+        enabled: true,
+        envFiles: ["/tmp/a.env"],
+        credentialPaths: ["/tmp/creds/token"],
+        includeComments: false,
+        maxCommentChars: 1,
+        agents: ["main"],
+      },
+    }).workspaceEnv,
+  ).toEqual({
+    enabled: true,
+    envFiles: ["/tmp/a.env"],
+    credentialPaths: ["/tmp/creds/token"],
+    includeComments: false,
+    maxCommentChars: 1,
+    agents: ["main"],
+  });
+  expect(parseConfig({ workspaceEnv: { maxCommentChars: 256 } }).workspaceEnv.maxCommentChars).toBe(
+    256,
+  );
 });
 
 it("validates every nested compaction bound, integer field, and boolean", () => {

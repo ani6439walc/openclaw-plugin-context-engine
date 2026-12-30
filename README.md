@@ -60,9 +60,51 @@ avoid reusing a single-slot registry.
 | `disabledContributors` | `[]`    | Contributor IDs to exclude from ordinary fan-out.                                                                              |
 | `ephemeralCacheOptOut` | `false` | Set to true to add `cacheCheckpoint: false`. This can reduce intra-turn cache reuse on direct Anthropic tool loops.            |
 | `modelGuidance`        | off     | Short built-in guidance for listed models. See the next section.                                                               |
+| `workspaceEnv`         | off     | Names and paths only, on auth-like turns. See [Workspace environment names](#workspace-environment-names).                     |
 | `debugPerfTiming`      | `false` | Log per-contributor outcomes and durations. Assemblies with a run ID also emit `plugin:context-engine` timing events.          |
 
 The appended user message can cause OpenClaw’s optional decision-based tool prefilter to retain the full baseline toolset. The automated two-turn check uses a local OpenAI-compatible provider fixture. It does not measure cache performance or exercise Google or Anthropic transport behavior.
+
+## Workspace environment names
+
+`workspaceEnv` is off by default. When it is on, a short names-and-paths block may be added to the ephemeral `<openclaw_turn_context version="1">` message. The next turn strips that message, so the block does not stay in the cached history prefix. A turn that does not match a trigger adds nothing.
+
+```json
+{
+  "workspaceEnv": {
+    "enabled": true,
+    "envFiles": ["/path/to/.env"],
+    "credentialPaths": ["/path/to/ani.token"],
+    "includeComments": true,
+    "maxCommentChars": 64,
+    "agents": ["main"]
+  }
+}
+```
+
+`agents` uses the same agent id as [per-model guidance](#per-model-guidance). Leave it out to include every agent. An empty list is invalid. Paths come only from config. The plugin does not assume a home directory.
+
+The block is injected only when the current prompt, or one of the last two tool results, matches a trigger:
+
+- A case-insensitive token: `401`, `403`, `unauthorized`, `forbidden`, `token`, `password`, `密碼`, `api key`, `apikey`, `api_key`, `key`, `secret`, `credential`, `憑證`, `ssh`, `sudo`, `.env`, `oauth`, `auth`. ASCII words match as whole tokens, so `keyboard` does not match `key` and `author` does not match `auth`. `.env`, `401`, `403`, and the CJK terms match as written.
+- A discovered env name, or a leading `_` segment chain at least 4 characters long (`UNIFI` from `UNIFI_API_KEY`, `HOME_ASSISTANT` from `HOME_ASSISTANT_TOKEN`), as a whole token.
+- The basename or parent directory of a configured credential path that exists as a regular file (`incident-claims`, `ani.token`).
+
+```text
+[workspace_env] (names/paths only; never print values)
+env(/path/to/.env): UNIFI_API_KEY (Unifi controller), GHOST_ADMIN_KEY
+creds: /path/to/ani.token
+```
+
+Secret isolation:
+
+- Env lines contribute the name left of `=` (`^[A-Z][A-Z0-9_]+$`, optional `export`). The value is discarded and is never stored, logged, or injected. A value that contains a trigger word does not fire a turn by itself.
+- `includeComments` may attach the single `#` line directly above a name. The label is capped at `maxCommentChars` (default 64), reduced to one ASCII line, and dropped when it contains `=`, `sk-`, `ghp_`, `Bearer `, `://`, or a high-entropy run of 24 or more characters.
+- `credentialPaths` are checked with `stat` only. The file is never opened.
+- Lookup caches `mtimeMs` and `size` per path, plus the comment settings, so an unchanged env file is not read again.
+- A missing or unreadable file is skipped. `assemble()` still returns the turn.
+
+Shown entries are capped (3 env files, 20 names per file, 8 credential paths) and the extra count is explicit.
 
 ## Per-model guidance
 
