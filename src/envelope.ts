@@ -67,8 +67,22 @@ export function isNotesMessage(msg: AgentMessage) {
 export function hasSameText(msg: AgentMessage, other: AgentMessage) {
   return userText(msg) === userText(other);
 }
+/** A synthetic envelope this process marked. Quoted tag text is not enough. */
+export function isSyntheticEnvelope(msg: object): boolean {
+  return (
+    isOwnEnvelope(msg as AgentMessage) ||
+    isWorkspaceEnvMessage(msg) ||
+    isNotesMessage(msg as AgentMessage)
+  );
+}
+
+/**
+ * Drops synthetic turn-context envelopes on a contributor memo miss.
+ * Same-array when nothing is marked, so a replayed history keeps its identity.
+ */
 export function stripEnvelopes(messages: AgentMessage[]) {
-  return messages.filter((msg) => !isEnvelopeMessage(msg));
+  if (!messages.some((msg) => isSyntheticEnvelope(msg))) return messages;
+  return messages.filter((msg) => !isSyntheticEnvelope(msg));
 }
 
 export function buildEnvelope(

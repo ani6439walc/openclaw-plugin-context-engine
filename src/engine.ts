@@ -336,9 +336,12 @@ export class UnifiedContextEngine implements ContextEngine {
         const messages = projectCompactedMessages(params.messages, state, params);
         return { messages, estimatedTokens: estimateTokens(messages) };
       }
+      // A promptless re-assemble is still this turn: keep a marked envelope for in-place refresh.
+      // A new user prompt is a memo miss and drops only marked synthetic envelopes, not quoted text.
+      const replay = Boolean(memo) || params.prompt === undefined;
       const messages = appendCompactionSummaryRecallHint(
         projectCompactedMessages(
-          memo ? params.messages : stripEnvelopes(params.messages),
+          replay ? params.messages : stripEnvelopes(params.messages),
           state,
           params,
         ),

@@ -405,12 +405,17 @@ async function loadEnvNames(
       hit.size === st.size
     )
       return hit.entries;
-    if (!allowRead) {
+    // A truncated prefix can split a quoted value and invent a name. Skip the whole file.
+    if (!allowRead || st.size > MAX_ENV_FILE_BYTES) {
       cache.delete(filePath);
       return [];
     }
-    const buf = Buffer.allocUnsafe(MAX_ENV_FILE_BYTES);
-    const { bytesRead } = await raceSignal(signal, fh.read(buf, 0, MAX_ENV_FILE_BYTES, 0));
+    const buf = Buffer.allocUnsafe(MAX_ENV_FILE_BYTES + 1);
+    const { bytesRead } = await raceSignal(signal, fh.read(buf, 0, MAX_ENV_FILE_BYTES + 1, 0));
+    if (bytesRead > MAX_ENV_FILE_BYTES) {
+      cache.delete(filePath);
+      return [];
+    }
     const text = buf.subarray(0, bytesRead).toString("utf8");
     const entries = parseEnvNames(text).map((name) => ({ name }));
     rememberCache(filePath, {
@@ -425,7 +430,11 @@ async function loadEnvNames(
     cache.delete(filePath);
     return [];
   } finally {
-    await fh?.close().catch(() => {});
+    if (fh) {
+      // Node's close waits for an in-flight read. Do not block assembly on that.
+      const closing = fh.close().catch(() => {});
+      if (!signal?.aborted) await closing;
+    }
   }
 }
 

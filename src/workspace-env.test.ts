@@ -509,7 +509,7 @@ it("rejects an env file that shares a credential inode and does not read it", as
   expect(block ?? "").not.toContain("OK_NAME");
 });
 
-it("fails open on missing or non-files and parses only the first 64 KiB", async () => {
+it("fails open on missing or non-files and skips an env file larger than 64 KiB", async () => {
   const dir = "/tmp/not-a-file";
   const head = "HEAD_KEY=1\n";
   const oversized = head + "x".repeat(MAX_ENV_FILE_BYTES) + "\nTAIL_KEY=1\n";
@@ -525,11 +525,63 @@ it("fails open on missing or non-files and parses only the first 64 KiB", async 
     io,
   });
   expect(block).toContain("FOO_BAR");
-  expect(block).toContain("HEAD_KEY");
+  expect(block).not.toContain("HEAD_KEY");
   expect(block).not.toContain("TAIL_KEY");
-  expect(reads).toEqual(["/huge.env", ENV]);
-  expect(readLengths).toEqual([MAX_ENV_FILE_BYTES, MAX_ENV_FILE_BYTES]);
+  expect(reads).toEqual([ENV]);
+  expect(readLengths).toEqual([MAX_ENV_FILE_BYTES + 1]);
   expect(reads).not.toContain(dir);
+});
+
+it("skips an oversized env file whose quoted value crosses 64 KiB", async () => {
+  const text = `OUTER="${"x".repeat(MAX_ENV_FILE_BYTES)}\nFAKE_KEY=1\nend"\nREAL_KEY=1\n`;
+  expect(Buffer.byteLength(text)).toBeGreaterThan(MAX_ENV_FILE_BYTES);
+  const { io, reads } = fakeIo({
+    [ENV]: { text, mtimeMs: 1, size: Buffer.byteLength(text) },
+  });
+  const block = await render("401", io);
+  expect(block).toBeUndefined();
+  expect(reads).toEqual([]);
+  const lying = fakeIo({
+    [ENV]: { text, mtimeMs: 2, size: 32 },
+  });
+  const probed = await render("401", lying.io);
+  expect(probed ?? "").not.toContain("FAKE_KEY");
+  expect(probed ?? "").not.toContain("REAL_KEY");
+  expect(probed ?? "").not.toContain("OUTER");
+  expect(lying.readLengths).toEqual([MAX_ENV_FILE_BYTES + 1]);
+});
+
+it("returns on abort without waiting for a hung read to close", async () => {
+  let closeCalled = false;
+  const text = "FOO_BAR=1\n";
+  const io: WorkspaceEnvIo = {
+    async stat() {
+      return { dev: 1, ino: 1, mtimeMs: 1, size: text.length, isFile: () => true };
+    },
+    async open() {
+      return {
+        async stat() {
+          return { dev: 1, ino: 3, mtimeMs: 1, size: text.length, isFile: () => true };
+        },
+        read: () => new Promise(() => {}),
+        close: () => {
+          closeCalled = true;
+          return new Promise(() => {});
+        },
+      };
+    },
+  };
+  const started = Date.now();
+  const block = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: [ENV] }),
+    prompt: "401",
+    messages: [],
+    io,
+    budgetMs: 40,
+  });
+  expect(block).toBeUndefined();
+  expect(closeCalled).toBe(true);
+  expect(Date.now() - started).toBeLessThan(1000);
 });
 
 it("evicts the oldest cache entry past 64 paths", async () => {
@@ -912,6 +964,37 @@ it("puts workspace names in their own envelope beside other contributors", async
   expect(
     texts.some((text) => text.includes("[workspace_env]") && !text.includes("skill_harness")),
   ).toBe(true);
+});
+
+it("keeps a quoted turn-context user message on a contributor memo miss", async () => {
+  const quoted = {
+    role: "user" as const,
+    content:
+      'note <openclaw_turn_context version="1">not synthetic</openclaw_turn_context> [workspace_env]',
+    timestamp: 1,
+  };
+  const tool = {
+    role: "toolResult" as const,
+    toolCallId: "t",
+    content: [{ type: "text" as const, text: quoted.content }],
+  };
+  const engine = boot({});
+  const session = { sessionId: "quote-miss", sessionKey: "agent:example:main" };
+  const first = await engine.assemble({
+    ...session,
+    prompt: "hello there",
+    messages: [quoted, tool] as never,
+  });
+  expect(first.messages).toContain(quoted);
+  expect(first.messages).toContain(tool);
+  const second = await engine.assemble({
+    ...session,
+    prompt: "a different question entirely",
+    messages: [quoted, tool] as never,
+  });
+  expect(second.messages).toContain(quoted);
+  expect(second.messages).toContain(tool);
+  expect(body(second.messages)).toContain("not synthetic");
 });
 
 it("keeps ordinary messages that mention workspace markers", async () => {
