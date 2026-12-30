@@ -431,9 +431,16 @@ async function loadEnvNames(
     return [];
   } finally {
     if (fh) {
-      // Node's close waits for an in-flight read. Do not block assembly on that.
+      // Close can outlive the read. Abort during close must not keep assembly waiting.
       const closing = fh.close().catch(() => {});
-      if (!signal?.aborted) await closing;
+      if (!signal) await closing;
+      else {
+        try {
+          await raceSignal(signal, closing);
+        } catch {
+          /* Abort wins. A rejected close is already swallowed above. */
+        }
+      }
     }
   }
 }

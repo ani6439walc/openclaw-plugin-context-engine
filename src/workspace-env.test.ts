@@ -584,6 +584,50 @@ it("returns on abort without waiting for a hung read to close", async () => {
   expect(Date.now() - started).toBeLessThan(1000);
 });
 
+it("returns when abort fires while close is still pending after a finished read", async () => {
+  let closeCalled = false;
+  const text = "FOO_BAR=1\n";
+  const ctrl = new AbortController();
+  const io: WorkspaceEnvIo = {
+    async stat() {
+      return { dev: 1, ino: 1, mtimeMs: 1, size: text.length, isFile: () => true };
+    },
+    async open() {
+      return {
+        async stat() {
+          return { dev: 1, ino: 5, mtimeMs: 1, size: text.length, isFile: () => true };
+        },
+        async read(buffer, offset, length) {
+          const bytes = Buffer.from(text);
+          const n = Math.min(length, bytes.length);
+          bytes.copy(buffer, offset, 0, n);
+          return { bytesRead: n };
+        },
+        close: () => {
+          closeCalled = true;
+          const pending = new Promise<void>((_resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("close failed")), 5_000);
+            timer.unref?.();
+          });
+          queueMicrotask(() => ctrl.abort());
+          return pending;
+        },
+      };
+    },
+  };
+  const started = Date.now();
+  const block = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: [ENV] }),
+    prompt: "401",
+    messages: [],
+    io,
+    signal: ctrl.signal,
+  });
+  expect(closeCalled).toBe(true);
+  expect(block).toBeUndefined();
+  expect(Date.now() - started).toBeLessThan(1000);
+});
+
 it("evicts the oldest cache entry past 64 paths", async () => {
   const files: Record<string, FakeFile> = {};
   for (let i = 0; i < 65; i++) {
