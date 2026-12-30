@@ -67,7 +67,7 @@ The appended user message can cause OpenClaw’s optional decision-based tool pr
 
 ## Workspace environment names
 
-`workspaceEnv` is off by default. When it is on, a short names-and-paths block may be added to the ephemeral `<openclaw_turn_context version="1">` message. The next turn strips that message, so the block does not stay in the cached history prefix. A turn that does not match a trigger adds nothing.
+`workspaceEnv` is off by default. When it is on, a short names-and-paths block is its own ephemeral `<openclaw_turn_context version="1">` message, appended after any contributor envelope. It is not stored in the contributor memo, so a later tool result in the same turn can still add it, and turning the block off removes a replayed copy. The next assemble strips that message, so it does not stay in the cached history prefix. A turn that does not match a current-turn trigger adds nothing.
 
 ```json
 {
@@ -75,20 +75,23 @@ The appended user message can cause OpenClaw’s optional decision-based tool pr
     "enabled": true,
     "envFiles": ["/path/to/.env"],
     "credentialPaths": ["/path/to/ani.token"],
-    "includeComments": true,
-    "maxCommentChars": 64,
+    "triggerKeywords": ["unifi"],
+    "labels": { "UNIFI_API_KEY": "Unifi controller" },
     "agents": ["main"]
   }
 }
 ```
 
-`agents` uses the same agent id as [per-model guidance](#per-model-guidance). Leave it out to include every agent. An empty list is invalid. Paths come only from config. The plugin does not assume a home directory.
+`agents` uses the same agent id as [per-model guidance](#per-model-guidance). Leave it out to include every agent. An empty list is invalid. Paths come only from config. The plugin does not assume a home directory. `envFiles` and `credentialPaths` must not resolve to the same path (`path.resolve`, at most 32 entries each). There is no `includeComments` or `maxCommentChars` setting. `labels` is optional and defaults to `{}`: keys must match `^[A-Z][A-Z0-9_]+$`, and each value is 1–64 characters. `triggerKeywords` is optional (at most 32 strings, each 1–64 characters).
 
-The block is injected only when the current prompt, or one of the last two tool results, matches a trigger:
+The block is considered only for the current turn. That is the current user message, or, when the host omits `prompt` (a tool loop of this turn), that user message plus `tool` / `toolResult` texts that come after it. Each piece is cut to 4096 characters before matching. A `401` from a previous completed turn does not fire a new casual prompt.
 
-- A case-insensitive token: `401`, `403`, `unauthorized`, `forbidden`, `token`, `password`, `密碼`, `api key`, `apikey`, `api_key`, `key`, `secret`, `credential`, `憑證`, `ssh`, `sudo`, `.env`, `oauth`, `auth`. ASCII words match as whole tokens, so `keyboard` does not match `key` and `author` does not match `auth`. `.env`, `401`, `403`, and the CJK terms match as written.
-- A discovered env name, or a leading `_` segment chain at least 4 characters long (`UNIFI` from `UNIFI_API_KEY`, `HOME_ASSISTANT` from `HOME_ASSISTANT_TOKEN`), as a whole token.
-- The basename or parent directory of a configured credential path that exists as a regular file (`incident-claims`, `ani.token`).
+Static checks run before any env file is opened:
+
+- A case-insensitive token: `401`, `403`, `unauthorized`, `forbidden`, `token`, `password`, `密碼`, `api key`, `apikey`, `api_key`, `key`, `secret`, `credential`, `憑證`, `ssh`, `sudo`, `.env`, `oauth`, `auth`, plus any `triggerKeywords`. ASCII words match as whole tokens, so `keyboard` does not match `key` and `author` does not match `auth`. `.env`, `401`, `403`, and the CJK terms match as written.
+- The basename or parent directory of a configured credential path (`incident-claims`, `ani.token`). This uses the path string only. The file is not opened to decide the trigger.
+
+A discovered env name, or a leading `_` segment chain at least 4 characters long (`UNIFI` from `UNIFI_API_KEY`, `HOME_ASSISTANT` from `HOME_ASSISTANT_TOKEN`), matches only after that file is already in the mtime cache. A cold cache and a casual prompt do not `stat` or read `.env`.
 
 ```text
 [workspace_env] (names/paths only; never print values)
@@ -98,10 +101,11 @@ creds: /path/to/ani.token
 
 Secret isolation:
 
-- Env lines contribute the name left of `=` (`^[A-Z][A-Z0-9_]+$`, optional `export`). The value is discarded and is never stored, logged, or injected. A value that contains a trigger word does not fire a turn by itself.
-- `includeComments` may attach the single `#` line directly above a name. The label is capped at `maxCommentChars` (default 64), reduced to one ASCII line, and dropped when it contains `=`, `sk-`, `ghp_`, `Bearer `, `://`, or a high-entropy run of 24 or more characters.
-- `credentialPaths` are checked with `stat` only. The file is never opened.
-- Lookup caches `mtimeMs` and `size` per path, plus the comment settings, so an unchanged env file is not read again.
+- Parsing is quote-aware and names-only. A top-level `NAME=` (`^[A-Z][A-Z0-9_]+$`, optional `export`) contributes the name. Single-quoted values and double-quoted values (`\"` escapes) may span lines; those lines are not read as assignments. The value is discarded in-process and is never stored, logged, or injected. `#` comments are not names and are never copied into the prompt.
+- A label is taken only from `labels[NAME]` for a name that was actually discovered. It is reduced to one ASCII line of at most 64 characters and dropped when it contains `=`, `sk-`, `ghp_`, `Bearer `, or `://`.
+- An env file is read only on a static trigger or when a warm cache entry's `mtimeMs` and `size` no longer match, and only up to 64 KiB. A larger file is skipped. The cache keeps at most 64 paths and evicts the oldest.
+- `credentialPaths` are checked with `stat` only, and only after a trigger has decided to emit a block. The file is never opened. A path that overlaps an env file is rejected at config validation.
+- Workspace I/O is raced against the remaining `totalTimeoutMs`. On timeout or abort, only this block is skipped. Contributor text already assembled is kept.
 - A missing or unreadable file is skipped. `assemble()` still returns the turn.
 
 Shown entries are capped (3 env files, 20 names per file, 8 credential paths) and the extra count is explicit.

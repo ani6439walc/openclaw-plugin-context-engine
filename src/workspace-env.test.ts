@@ -7,22 +7,27 @@ import plugin from "./index.js";
 import { UnifiedContextEngine } from "./engine.js";
 import { TURN_CONTEXT_REGISTRY_SYMBOL, getOrCreateTurnContextRegistry } from "./registry.js";
 import {
+  parseEnvNames,
   prepareWorkspaceEnv,
   resetWorkspaceEnvCache,
+  setWorkspaceEnvIoForTests,
   type WorkspaceEnvConfig,
   type WorkspaceEnvIo,
 } from "./workspace-env.js";
 
 const CANARY = "super-secret-401-CANARY-value";
 const CRED_CANARY = "credential-file-CANARY-do-not-read";
+const COMMENT_CANARY = "COMMENT-CANARY-do-not-copy";
 const dirs: string[] = [];
 
 beforeEach(() => {
   resetWorkspaceEnvCache();
+  setWorkspaceEnvIoForTests(undefined);
   delete (globalThis as Record<PropertyKey, unknown>)[TURN_CONTEXT_REGISTRY_SYMBOL];
 });
 afterEach(() => {
   resetWorkspaceEnvCache();
+  setWorkspaceEnvIoForTests(undefined);
   delete (globalThis as Record<PropertyKey, unknown>)[TURN_CONTEXT_REGISTRY_SYMBOL];
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -65,8 +70,7 @@ function cfg(extra: Partial<WorkspaceEnvConfig> = {}): WorkspaceEnvConfig {
     enabled: true,
     envFiles: [],
     credentialPaths: [],
-    includeComments: true,
-    maxCommentChars: 64,
+    labels: {},
     ...extra,
   };
 }
@@ -77,11 +81,13 @@ async function render(
   extra: Partial<WorkspaceEnvConfig> = {},
   messages: readonly { role?: string; content?: unknown }[] = [],
   agentId = "example",
+  promptMissing = false,
 ): Promise<string | undefined> {
   return prepareWorkspaceEnv({
     config: cfg({ envFiles: ["/app/.env"], ...extra }),
     agentId,
     prompt,
+    promptMissing,
     messages,
     io,
   });
@@ -90,9 +96,7 @@ async function render(
 const ENV = "/app/.env";
 const CRED = "/cfg/incident-claims/ani.token";
 
-function sampleFiles(
-  text = `# Unifi controller\nUNIFI_API_KEY=${CANARY}\nGHOST_ADMIN_KEY=${CANARY}\n`,
-): {
+function sampleFiles(text = `UNIFI_API_KEY=${CANARY}\nGHOST_ADMIN_KEY=${CANARY}\n`): {
   files: Record<string, FakeFile>;
 } {
   return {
@@ -103,7 +107,25 @@ function sampleFiles(
   };
 }
 
-it("stays silent when disabled, for another agent, or on casual chat", async () => {
+it("parses quote-aware names and never emits a key hidden inside a multiline secret", () => {
+  const text = [
+    `# ${COMMENT_CANARY}`,
+    'REAL_KEY="hello',
+    "FAKE_KEY=123",
+    `still ${CANARY}"`,
+    "OTHER_KEY=ok",
+    "export QUOTED='line",
+    "INNER_KEY=1",
+    "end'",
+    'ESCAPED="a \\" FAKE_KEY=9"',
+    "NEXT_KEY=1",
+    "# FAKE_KEY=123",
+    "lower_key=no",
+  ].join("\n");
+  expect(parseEnvNames(text)).toEqual(["REAL_KEY", "OTHER_KEY", "QUOTED", "ESCAPED", "NEXT_KEY"]);
+});
+
+it("stays silent when disabled, for another agent, or on a cold casual chat", async () => {
   const { io, reads, stats } = fakeIo(sampleFiles().files);
   expect(
     await prepareWorkspaceEnv({
@@ -123,80 +145,41 @@ it("stays silent when disabled, for another agent, or on casual chat", async () 
       io,
     }),
   ).toBeUndefined();
-  expect(stats).toEqual([]);
-  expect(reads).toEqual([]);
   expect(await render("what is the weather tomorrow", io)).toBeUndefined();
   expect(await render("how do I pick a keyboard", io)).toBeUndefined();
   expect(await render("the author of the book", io)).toBeUndefined();
   expect(await render("tokenizer design notes", io)).toBeUndefined();
-  expect(reads).toEqual([ENV]);
-  expect(stats).toEqual([ENV, ENV, ENV, ENV]);
+  expect(await render("unifi is down", io)).toBeUndefined();
+  expect(stats).toEqual([]);
+  expect(reads).toEqual([]);
 });
 
-it("injects names and a capped label, never env values or secret-looking comments", async () => {
-  const long = "deployment region note that runs past the cap EXTRA_SUFFIX";
+it("injects discovered names and config labels, never values or comments", async () => {
   const text = [
-    "# Unifi controller",
+    `# ${COMMENT_CANARY}`,
     `UNIFI_API_KEY=${CANARY}`,
-    "# sk-live-abcdefghijklmnopqrstuvwxyz",
     `SECRET_TOKEN=${CANARY}`,
-    "# ghp_abcdefghijklmnopqrstuvwxyz",
-    `GH_TOKEN=${CANARY}`,
-    "# Bearer admin-token",
-    `OAUTH_TOKEN=${CANARY}`,
-    "# see https://user:pass@example.com/hook",
-    `WEBHOOK_URL=${CANARY}`,
-    "# token = admin",
-    `INLINE_SECRET=${CANARY}`,
-    `# ${"abcdef0123456789".repeat(2)}`,
-    `HEX_RUN=${CANARY}`,
-    "# ask-admin portal",
-    `PORTAL_NAME=${CANARY}`,
-    `# ${long}`,
-    `LONG_LABEL=${CANARY}`,
-    "# 控制器 Unifi desk",
-    `DESK_NAME=${CANARY}`,
-    "# first label",
-    "",
-    `BLANK_GAP=${CANARY}`,
-    "# skipped label",
     "not_a_name=lower",
-    `NEXT_NAME=${CANARY}`,
-    "# duplicate",
-    `UNIFI_API_KEY=${CANARY}-again`,
     `  export GHOST_ADMIN_KEY = ${CANARY}`,
     `lower_key=${CANARY}`,
   ].join("\n");
   const { io, reads } = fakeIo({
     [ENV]: { text, mtimeMs: 1, size: text.length },
   });
-  const block = await render("got HTTP 401", io, { maxCommentChars: 16 });
+  const block = await render("got HTTP 401", io, {
+    labels: {
+      UNIFI_API_KEY: "Unifi controller",
+      SECRET_TOKEN: "sk-live-abcdefghijklmnopqrstuvwxyz",
+      GHOST_ADMIN_KEY: "see https://user:pass@example.com/hook",
+    },
+  });
   expect(block).toContain("[workspace_env] (names/paths only; never print values)");
   expect(block).toContain("UNIFI_API_KEY (Unifi controller)");
-  expect(block).toContain("PORTAL_NAME (ask-admin portal)");
-  expect(block).toContain("LONG_LABEL (deployment regio)");
-  expect(block).toContain("DESK_NAME (Unifi desk)");
-  expect(block).toContain("BLANK_GAP");
-  expect(block).toContain("NEXT_NAME");
+  expect(block).toContain("SECRET_TOKEN");
   expect(block).toContain("GHOST_ADMIN_KEY");
-  expect(block).not.toContain("EXTRA_SUFFIX");
-  for (const name of [
-    "SECRET_TOKEN",
-    "GH_TOKEN",
-    "OAUTH_TOKEN",
-    "WEBHOOK_URL",
-    "INLINE_SECRET",
-    "HEX_RUN",
-  ])
-    expect(block).toContain(name);
   expect(block).not.toContain("sk-live");
-  expect(block).not.toContain("ghp_");
-  expect(block).not.toContain("Bearer");
   expect(block).not.toContain("://");
-  expect(block).not.toContain("abcdef0123456789");
-  expect(block).not.toContain("token = admin");
-  expect(block).not.toContain("first label");
-  expect(block).not.toContain("skipped label");
+  expect(block).not.toContain(COMMENT_CANARY);
   expect(block).not.toContain("not_a_name");
   expect(block).not.toContain("lower_key");
   expect(block).not.toContain(CANARY);
@@ -205,63 +188,58 @@ it("injects names and a capped label, never env values or secret-looking comment
   expect(block).not.toMatch(/^[A-Z][A-Z0-9_]+=/m);
 });
 
-it("drops labels when comments are disabled and ignores a value that only looks like a trigger", async () => {
-  const text = `# Unifi controller\nPLAIN_FLAG=please-401-unauthorized-${CANARY}\n`;
-  const { io } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
+it("does not treat a value or a quoted inner assignment as a trigger or a name", async () => {
+  const text = [
+    `PLAIN_FLAG=please-401-unauthorized-${CANARY}`,
+    'REAL_KEY="x',
+    "FAKE_KEY=123",
+    'y"',
+  ].join("\n");
+  const { io, reads } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
   expect(await render("hello weather", io)).toBeUndefined();
-  const block = await render("sudo failed", io, { includeComments: false });
+  expect(reads).toEqual([]);
+  const block = await render("sudo failed", io, { labels: { REAL_KEY: "portal" } });
   expect(block).toContain("PLAIN_FLAG");
-  expect(block).not.toContain("Unifi");
+  expect(block).toContain("REAL_KEY (portal)");
+  expect(block).not.toContain("FAKE_KEY");
   expect(block).not.toContain(CANARY);
   expect(block).not.toContain("401");
 });
 
-it("reuses the mtime and size cache until the file changes", async () => {
-  const text = `# alpha\nFOO_BAR=${CANARY}\n`;
+it("reuses a warm mtime cache and does not reread until a trigger sees a change", async () => {
+  const text = `FOO_BAR=${CANARY}\n`;
   const files = { [ENV]: { text, mtimeMs: 5, size: 20 } };
   const { io, reads } = fakeIo(files);
-  expect(await render("401", io)).toContain("FOO_BAR (alpha)");
-  expect(await render("403 forbidden", io)).toContain("FOO_BAR (alpha)");
+  expect(await render("401", io, { labels: { FOO_BAR: "alpha" } })).toContain("FOO_BAR (alpha)");
+  expect(await render("403 forbidden", io, { labels: { FOO_BAR: "alpha" } })).toContain("FOO_BAR");
   expect(reads).toEqual([ENV]);
   files[ENV].size = 21;
-  files[ENV].text = `# beta!\nFOO_BAR=${CANARY}\n`;
-  expect(await render(".env", io)).toContain("FOO_BAR (beta!)");
+  files[ENV].text = `FOO_BAR=${CANARY}\nBAR_NAME=1\n`;
+  expect(await render("unifi", io)).toBeUndefined();
+  expect(reads).toEqual([ENV]);
+  expect(await render(".env", io)).toContain("BAR_NAME");
   expect(reads).toEqual([ENV, ENV]);
-  files[ENV].mtimeMs = 9;
-  files[ENV].text = `# gamma\nFOO_BAR=${CANARY}\n`;
-  expect(await render("password", io)).toContain("FOO_BAR (gamma)");
-  expect(reads).toHaveLength(3);
-  const again = await render("the api key", io, { maxCommentChars: 3 });
-  expect(again).toContain("FOO_BAR (gam)");
-  expect(again).not.toContain("gamma");
-  expect(reads).toHaveLength(4);
 });
 
 it("uses a real file mtime cache and does not reread an unchanged env file", async () => {
   const dir = tempDir();
   const filePath = path.join(dir, ".env");
-  const body1 = `# alpha-label\nFOO_NAME=secret-one\n`;
-  const body2 = `# beta-label!\nFOO_NAME=secret-two\n`;
+  const body1 = `# ${COMMENT_CANARY}\nFOO_NAME=secret-one\n`;
+  const body2 = `# ${COMMENT_CANARY}\nBAR_NAME=secret-two\n`;
   expect(body1.length).toBe(body2.length);
   writeFileSync(filePath, body1);
   const pinned = new Date(1_700_000_000_000);
   utimesSync(filePath, pinned, pinned);
   const base = cfg({ envFiles: [filePath] });
-  const first = await prepareWorkspaceEnv({
-    config: base,
-    prompt: "401",
-    messages: [],
-  });
-  expect(first).toContain("FOO_NAME (alpha-label)");
+  const first = await prepareWorkspaceEnv({ config: base, prompt: "401", messages: [] });
+  expect(first).toContain("FOO_NAME");
+  expect(first).not.toContain(COMMENT_CANARY);
+  expect(first).not.toContain("secret-one");
   writeFileSync(filePath, body2);
   utimesSync(filePath, pinned, pinned);
-  const cached = await prepareWorkspaceEnv({
-    config: base,
-    prompt: "403",
-    messages: [],
-  });
-  expect(cached).toContain("alpha-label");
-  expect(cached).not.toContain("beta-label");
+  const cached = await prepareWorkspaceEnv({ config: base, prompt: "403", messages: [] });
+  expect(cached).toContain("FOO_NAME");
+  expect(cached).not.toContain("BAR_NAME");
   const bumped = new Date(pinned.getTime() + 5000);
   utimesSync(filePath, bumped, bumped);
   const fresh = await prepareWorkspaceEnv({
@@ -269,13 +247,14 @@ it("uses a real file mtime cache and does not reread an unchanged env file", asy
     prompt: "unauthorized",
     messages: [],
   });
-  expect(fresh).toContain("beta-label");
-  expect(fresh).not.toContain("alpha-label");
+  expect(fresh).toContain("BAR_NAME");
+  expect(fresh).not.toContain("FOO_NAME");
   expect(fresh).not.toContain("secret-one");
   expect(fresh).not.toContain("secret-two");
+  expect(fresh).not.toContain(COMMENT_CANARY);
 });
 
-it("matches name prefixes and credential path parts without reading credential files", async () => {
+it("matches name prefixes only after a warm cache, and never reads credential files", async () => {
   const text = [
     `UNIFI_API_KEY=${CANARY}`,
     `HOME_ASSISTANT_TOKEN=${CANARY}`,
@@ -289,12 +268,12 @@ it("matches name prefixes and credential path parts without reading credential f
     "/cfg/dokploy": { text: CRED_CANARY, mtimeMs: 1, size: 4, file: false },
   });
   const config = cfg({ envFiles: [ENV], credentialPaths: [CRED, missing, "/cfg/dokploy"] });
-  const unifi = await prepareWorkspaceEnv({
-    config,
-    prompt: "unifi is down",
-    messages: [],
-    io,
-  });
+  expect(
+    await prepareWorkspaceEnv({ config, prompt: "unifi is down", messages: [], io }),
+  ).toBeUndefined();
+  expect(reads).toEqual([]);
+
+  const unifi = await prepareWorkspaceEnv({ config, prompt: "401", messages: [], io });
   expect(unifi).toContain(`env(${ENV}):`);
   expect(unifi).toContain("UNIFI_API_KEY");
   expect(unifi).toContain(`creds: ${CRED}`);
@@ -304,6 +283,9 @@ it("matches name prefixes and credential path parts without reading credential f
   expect(unifi).not.toContain(CRED_CANARY);
   expect(reads).toEqual([ENV]);
 
+  expect(
+    await prepareWorkspaceEnv({ config, prompt: "unifi is down", messages: [], io }),
+  ).toContain("UNIFI_API_KEY");
   expect(
     await prepareWorkspaceEnv({ config, prompt: "home_assistant offline", messages: [], io }),
   ).toContain("HOME_ASSISTANT_TOKEN");
@@ -325,49 +307,117 @@ it("matches name prefixes and credential path parts without reading credential f
   expect(reads).toEqual([ENV]);
 });
 
-it("triggers on the prompt or the last two tool results and ignores older ones", async () => {
+it("scans only the current turn, each piece cut to 4096 characters", async () => {
   const text = `WORKSPACE_TOKEN=${CANARY}\n`;
-  const { io } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
-  const old: { role: string; content: unknown }[] = [
-    { role: "toolResult", content: [{ type: "text", text: "HTTP 401 unauthorized" }] },
-    { role: "toolResult", content: "ok" },
-    { role: "tool", content: [{ type: "text", text: "fine" }] },
-  ];
-  expect(await render("hello there", io, {}, old)).toBeUndefined();
-  const recent = [
+  const { io, reads } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
+  const previous = [
     { role: "user", content: "earlier" },
     { role: "toolResult", content: [{ type: "text", text: `upstream 403 ${CANARY}` }] },
   ];
-  const block = await render("what happened", io, {}, recent);
-  expect(block).toContain("WORKSPACE_TOKEN");
-  expect(block).not.toContain(CANARY);
-  expect(block).not.toContain("upstream");
+  expect(await render("what happened", io, {}, previous)).toBeUndefined();
+  expect(reads).toEqual([]);
+  const sameTurn = await render("", io, {}, previous, "example", true);
+  expect(sameTurn).toContain("WORKSPACE_TOKEN");
+  expect(sameTurn).not.toContain(CANARY);
+  expect(sameTurn).not.toContain("upstream");
   expect(await render("密碼錯誤", io)).toContain("WORKSPACE_TOKEN");
   expect(await render("缺少憑證", io)).toContain("WORKSPACE_TOKEN");
   expect(await render("check the .env file", io)).toContain("WORKSPACE_TOKEN");
   expect(await render("api key rejected", io)).toContain("WORKSPACE_TOKEN");
-  expect(await render("workspace folder", io)).toContain("WORKSPACE_TOKEN");
+  expect(await render("custom-hook failed", io, { triggerKeywords: ["custom-hook"] })).toContain(
+    "WORKSPACE_TOKEN",
+  );
+
+  const hidden = `${"y".repeat(4096)}401`;
+  resetWorkspaceEnvCache();
+  const quiet = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
+  expect(
+    await prepareWorkspaceEnv({
+      config: cfg({ envFiles: [ENV] }),
+      prompt: "",
+      promptMissing: true,
+      messages: [
+        { role: "user", content: "hello" },
+        { role: "toolResult", content: hidden },
+      ],
+      io: quiet.io,
+    }),
+  ).toBeUndefined();
+  expect(quiet.reads).toEqual([]);
+  const hit = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: [ENV] }),
+    prompt: "",
+    promptMissing: true,
+    messages: [
+      { role: "user", content: "hello" },
+      { role: "toolResult", content: "z".repeat(5000) },
+      { role: "toolResult", content: "401" },
+    ],
+    io: quiet.io,
+  });
+  expect(hit).toContain("WORKSPACE_TOKEN");
+  expect(quiet.reads).toEqual([ENV]);
 });
 
-it("fails open when files are missing, unreadable, or not regular files", async () => {
+it("fails open when files are missing, unreadable, oversized, or not regular files", async () => {
   const dir = "/tmp/not-a-file";
-  const { io } = fakeIo({
+  const oversized = "x".repeat(70_000);
+  const { io, reads } = fakeIo({
     [dir]: { mtimeMs: 1, size: 1, file: false, text: CANARY },
     [ENV]: { text: `FOO_BAR=${CANARY}`, mtimeMs: 1, size: 10 },
+    "/huge.env": { text: oversized, mtimeMs: 1, size: 65_537 },
   });
   const opened: string[] = [];
+  const inner = io.readFile.bind(io);
   io.readFile = async (filePath) => {
     opened.push(filePath);
-    throw new Error("EACCES");
+    if (filePath === "/huge.env") throw new Error("should not read");
+    return inner(filePath, "utf8");
   };
-  const config = cfg({
-    envFiles: ["/missing/.env", dir, ENV],
-    credentialPaths: ["/missing/token", dir],
-  });
   await expect(
-    prepareWorkspaceEnv({ config, prompt: "401", messages: [], io }),
-  ).resolves.toBeUndefined();
+    prepareWorkspaceEnv({
+      config: cfg({ envFiles: ["/missing/.env", dir, "/huge.env", ENV], credentialPaths: [dir] }),
+      prompt: "401",
+      messages: [],
+      io,
+    }),
+  ).resolves.toContain("FOO_BAR");
   expect(opened).toEqual([ENV]);
+  expect(reads).not.toContain("/huge.env");
+  expect(reads).not.toContain(dir);
+});
+
+it("evicts the oldest cache entry past 64 paths", async () => {
+  const files: Record<string, FakeFile> = {};
+  for (let i = 0; i < 65; i++) {
+    const text = `VAR_${i}=x\n`;
+    files[`/e/${i}.env`] = { text, mtimeMs: 1, size: text.length };
+  }
+  const { io, reads } = fakeIo(files);
+  for (let i = 0; i < 65; i++) {
+    await prepareWorkspaceEnv({
+      config: cfg({ envFiles: [`/e/${i}.env`] }),
+      prompt: "401",
+      messages: [],
+      io,
+    });
+  }
+  reads.length = 0;
+  await prepareWorkspaceEnv({
+    config: cfg({ envFiles: ["/e/0.env"] }),
+    prompt: "401",
+    messages: [],
+    io,
+  });
+  expect(reads).toEqual(["/e/0.env"]);
+  reads.length = 0;
+  await prepareWorkspaceEnv({
+    config: cfg({ envFiles: ["/e/64.env"] }),
+    prompt: "403",
+    messages: [],
+    io,
+  });
+  expect(reads).toEqual([]);
 });
 
 it("bounds a long inventory on one block", async () => {
@@ -383,7 +433,7 @@ it("bounds a long inventory on one block", async () => {
   const block = await prepareWorkspaceEnv({
     config: cfg({
       envFiles,
-      credentialPaths: Object.keys(files).filter((p) => p.startsWith("/cred")),
+      credentialPaths: Object.keys(files).filter((filePath) => filePath.startsWith("/cred")),
     }),
     prompt: "401",
     messages: [],
@@ -399,7 +449,7 @@ it("bounds a long inventory on one block", async () => {
   expect(reads.every((file) => file.endsWith(".env"))).toBe(true);
 });
 
-function boot(config: Record<string, unknown>): UnifiedContextEngine {
+function boot(config: Record<string, unknown>, current?: () => unknown): UnifiedContextEngine {
   let engine!: UnifiedContextEngine;
   const api = {
     runtime: {
@@ -409,6 +459,7 @@ function boot(config: Record<string, unknown>): UnifiedContextEngine {
           registerIfAbsent: async () => true,
         }),
       },
+      ...(current ? { config: { current } } : {}),
     },
     logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
     pluginConfig: config,
@@ -431,13 +482,16 @@ function body(messages: unknown): string {
   return JSON.stringify(messages);
 }
 
-it("does not inject by default and strips the envelope on the next turn", async () => {
+it("does not inject by default, strips the envelope next turn, and keeps the history prefix", async () => {
   const dir = tempDir();
   const envPath = path.join(dir, ".env");
   const credDir = path.join(dir, "incident-claims");
   mkdirSync(credDir);
   const credPath = path.join(credDir, "ani.token");
-  writeFileSync(envPath, `# Unifi controller\nUNIFI_API_KEY=${CANARY}\n`);
+  writeFileSync(
+    envPath,
+    `# ${COMMENT_CANARY}\nREAL_KEY="hello\nFAKE_KEY=123\nstill ${CANARY}"\nUNIFI_API_KEY=${CANARY}\n`,
+  );
   writeFileSync(credPath, CRED_CANARY);
   const quiet = boot({});
   const casual = await quiet.assemble({
@@ -450,34 +504,47 @@ it("does not inject by default and strips the envelope on the next turn", async 
   expect(body(casual.messages)).not.toContain(CANARY);
 
   const engine = boot({
-    workspaceEnv: { enabled: true, envFiles: [envPath], credentialPaths: [credPath] },
+    workspaceEnv: {
+      enabled: true,
+      envFiles: [envPath],
+      credentialPaths: [credPath],
+      labels: { UNIFI_API_KEY: "Unifi controller" },
+    },
   });
+  const user = { role: "user", content: "previous question" };
   const params = {
     sessionId: "s-env",
     sessionKey: "agent:example:main",
     prompt: "got HTTP 401",
-    messages: [],
+    messages: [user] as never[],
   };
   const first = await engine.assemble(params);
   const rendered = body(first.messages);
+  expect(first.messages[0]).toBe(user);
   expect(rendered).toContain('openclaw_turn_context version=\\"1\\"');
   expect(rendered).toContain("[workspace_env] (names/paths only; never print values)");
   expect(rendered).toContain("UNIFI_API_KEY (Unifi controller)");
+  expect(rendered).toContain("REAL_KEY");
+  expect(rendered).not.toContain("FAKE_KEY");
+  expect(rendered).not.toContain(COMMENT_CANARY);
   expect(rendered).toContain(credPath);
   expect(rendered).not.toContain(CANARY);
   expect(rendered).not.toContain(CRED_CANARY);
 
+  const assistant = { role: "assistant", content: "done" };
   const second = await engine.assemble({
     ...params,
     prompt: "the weather looks clear today",
-    messages: [...first.messages, { role: "user", content: "got HTTP 401" }] as never,
+    messages: [...first.messages, assistant] as never,
   });
   const later = body(second.messages);
+  expect(second.messages[0]).toBe(user);
+  expect(second.messages.at(-1)).toBe(assistant);
   expect(later).not.toContain("openclaw_turn_context");
   expect(later).not.toContain("[workspace_env]");
   expect(later).not.toContain(CANARY);
-  expect(later).not.toContain(CRED_CANARY);
-  expect(later).toContain("got HTTP 401");
+  expect(later).not.toContain("FAKE_KEY");
+  expect(later).not.toContain(COMMENT_CANARY);
 });
 
 it("keeps the block off for the wrong agent, a disabled engine, and missing files", async () => {
@@ -521,7 +588,129 @@ it("keeps the block off for the wrong agent, a disabled engine, and missing file
   ).resolves.toEqual(expect.objectContaining({ messages: [] }));
 });
 
-it("triggers from a recent tool result and still wraps other contributors", async () => {
+it("isolates turns, follows a same-turn tool result after a memo hit, and honors disable", async () => {
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, `# ${COMMENT_CANARY}\nUNIFI_API_KEY=${CANARY}\n`);
+  const reads: string[] = [];
+  setWorkspaceEnvIoForTests({
+    async stat() {
+      return { mtimeMs: 1, size: 32, isFile: () => true };
+    },
+    async readFile(filePath) {
+      reads.push(filePath);
+      return `# ${COMMENT_CANARY}\nUNIFI_API_KEY=${CANARY}\n`;
+    },
+  });
+  let live: Record<string, unknown> = {
+    workspaceEnv: { enabled: true, envFiles: [envPath], labels: { UNIFI_API_KEY: "Unifi" } },
+  };
+  const engine = boot(live, () => ({
+    plugins: { entries: { "context-engine": { config: live } } },
+  }));
+  const contributor = vi.fn(async () => ({ ephemeralContext: "KEEP-CONTRIBUTOR" }));
+  getOrCreateTurnContextRegistry().register({
+    id: "skill-harness",
+    priority: 20,
+    prepareTurnContext: contributor,
+  });
+  const session = { sessionId: "turns", sessionKey: "agent:example:main" };
+  const crossed = await engine.assemble({
+    ...session,
+    prompt: "what is the weather",
+    messages: [
+      { role: "user", content: "check the api" },
+      {
+        role: "toolResult",
+        toolCallId: "old",
+        content: [{ type: "text", text: `HTTP 401 ${CANARY}` }],
+      },
+      { role: "assistant", content: "that failed" },
+    ] as never,
+  });
+  expect(body(crossed.messages)).not.toContain("[workspace_env]");
+  expect(reads).toEqual([]);
+  expect(contributor).toHaveBeenCalledTimes(1);
+
+  const first = await engine.assemble({
+    ...session,
+    sessionId: "memo",
+    prompt: "hello there",
+    messages: [],
+  });
+  expect(body(first.messages)).toContain("KEEP-CONTRIBUTOR");
+  expect(body(first.messages)).not.toContain("[workspace_env]");
+  expect(contributor).toHaveBeenCalledTimes(2);
+  const envelope = first.messages[0];
+  const loop = await engine.assemble({
+    ...session,
+    sessionId: "memo",
+    prompt: undefined,
+    messages: [
+      ...first.messages,
+      { role: "assistant", content: [{ type: "toolCall", id: "c" }] },
+      { role: "toolResult", toolCallId: "c", content: [{ type: "text", text: "HTTP 401" }] },
+    ] as never,
+  });
+  expect(contributor).toHaveBeenCalledTimes(2);
+  expect(loop.messages[0]).toBe(envelope);
+  const loopBody = body(loop.messages);
+  expect(loopBody).toContain("[workspace_env]");
+  expect(loopBody).toContain("UNIFI_API_KEY (Unifi)");
+  expect(loopBody).toContain("KEEP-CONTRIBUTOR");
+  expect(loopBody).not.toContain(CANARY);
+  expect(loopBody).not.toContain(COMMENT_CANARY);
+  expect(loopBody).not.toContain("FAKE_KEY");
+
+  const positive = await engine.assemble({
+    ...session,
+    sessionId: "disable",
+    prompt: "401",
+    messages: [],
+  });
+  expect(body(positive.messages)).toContain("[workspace_env]");
+  live = { workspaceEnv: { enabled: false, envFiles: [envPath] } };
+  const disabled = await engine.assemble({
+    ...session,
+    sessionId: "disable",
+    prompt: "401 again",
+    messages: positive.messages,
+  });
+  expect(body(disabled.messages)).not.toContain("[workspace_env]");
+  expect(body(disabled.messages)).not.toContain(CANARY);
+});
+
+it("skips only workspaceEnv when its budget expires and still returns contributors", async () => {
+  setWorkspaceEnvIoForTests({
+    stat: () => new Promise(() => {}),
+    readFile: async () => {
+      throw new Error("read");
+    },
+  });
+  const engine = boot({
+    workspaceEnv: { enabled: true, envFiles: ["/app/.env"] },
+    totalTimeoutMs: 500,
+    contributorTimeoutMs: 500,
+  });
+  getOrCreateTurnContextRegistry().register({
+    id: "keep",
+    priority: 10,
+    prepareTurnContext: async () => ({ ephemeralContext: "KEEP-CONTRIBUTOR" }),
+  });
+  const started = Date.now();
+  const result = await engine.assemble({
+    sessionId: "budget",
+    sessionKey: "agent:example:main",
+    prompt: "401",
+    messages: [],
+  });
+  expect(Date.now() - started).toBeLessThan(4000);
+  const rendered = body(result.messages);
+  expect(rendered).toContain("KEEP-CONTRIBUTOR");
+  expect(rendered).not.toContain("[workspace_env]");
+});
+
+it("puts workspace names in their own envelope beside other contributors", async () => {
   const dir = tempDir();
   const envPath = path.join(dir, ".env");
   writeFileSync(envPath, `ALPACA_KEY=${CANARY}\n`);
@@ -538,7 +727,7 @@ it("triggers from a recent tool result and still wraps other contributors", asyn
     sessionKey: "agent:example:main",
     prompt: "what happened",
     messages: [
-      { role: "toolResult", toolCallId: "old", content: [{ type: "text", text: "fine" }] },
+      { role: "user", content: "what happened" },
       {
         role: "toolResult",
         toolCallId: "new",
@@ -547,12 +736,17 @@ it("triggers from a recent tool result and still wraps other contributors", asyn
     ] as never,
   });
   const rendered = body(result.messages);
+  expect(rendered).toContain("ALPACA_KEY");
+  expect(rendered).toContain("<skill_harness_plugin>route</skill_harness_plugin>");
   const envelope = rendered.slice(rendered.indexOf("[workspace_env]"));
-  expect(envelope).toContain("ALPACA_KEY");
-  expect(envelope).toContain("<skill_harness_plugin>route</skill_harness_plugin>");
-  expect(envelope.indexOf("[workspace_env]")).toBeLessThan(
-    envelope.indexOf("skill_harness_plugin"),
-  );
   expect(envelope).not.toContain(CANARY);
-  expect(rendered.match(/openclaw_turn_context/g)?.length).toBe(2);
+  const texts = result.messages.map((message) => body([message]));
+  expect(
+    texts.some(
+      (text) => text.includes("skill_harness_plugin") && !text.includes("[workspace_env]"),
+    ),
+  ).toBe(true);
+  expect(
+    texts.some((text) => text.includes("[workspace_env]") && !text.includes("skill_harness")),
+  ).toBe(true);
 });

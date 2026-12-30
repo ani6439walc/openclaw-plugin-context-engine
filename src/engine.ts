@@ -44,6 +44,25 @@ function providerId(settings: Params["runtimeSettings"]): string | undefined {
 function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined {
   return run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1];
 }
+
+function messageText(message: { content?: unknown }): string {
+  const { content } = message;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (!block || typeof block !== "object" || !("text" in block)) return "";
+      const text = (block as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("");
+}
+
+/** Workspace names travel in their own envelope, never inside the contributor memo. */
+function isWorkspaceEnvelope(message: Message): boolean {
+  const text = messageText(message as { content?: unknown });
+  return text.includes("[workspace_env]") && text.includes("<openclaw_turn_context");
+}
 type Status = TurnContextAttemptRecord["status"];
 type Prepared = { atomic?: boolean; status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
@@ -305,6 +324,16 @@ export class UnifiedContextEngine implements ContextEngine {
     params: Params,
     reserve: (headroom: number) => number = () => 0,
   ): ReturnType<ContextEngine["assemble"]> {
+    const started = performance.now();
+    const produced = await this.assembleRegistered(params, reserve);
+    return this.appendWorkspace(produced, params, started);
+  }
+
+  /** Contributor fan-out and its memo. Workspace env is applied after every return. */
+  private async assembleRegistered(
+    params: Params,
+    reserve: (headroom: number) => number = () => 0,
+  ): ReturnType<ContextEngine["assemble"]> {
     let base = { messages: params.messages, estimatedTokens: 0 };
     try {
       const config = this.getConfig();
@@ -366,7 +395,7 @@ export class UnifiedContextEngine implements ContextEngine {
       const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
       const agentId =
         typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, sessionKey);
-      if (contributors.length === 0 && !config.workspaceEnv.enabled) {
+      if (contributors.length === 0) {
         remember(null);
         return base;
       }
@@ -406,31 +435,10 @@ export class UnifiedContextEngine implements ContextEngine {
           }),
         );
         if (controller.signal.aborted) return base;
-        let workspaceText = "";
-        if (config.workspaceEnv.enabled) {
-          try {
-            workspaceText =
-              (await prepareWorkspaceEnv({
-                config: config.workspaceEnv,
-                agentId,
-                prompt,
-                messages,
-                signal: controller.signal,
-              })) ?? "";
-          } catch {
-            // Names-only context is optional. A bad path must not abort the turn.
-            workspaceText = "";
-          }
-        }
-        if (controller.signal.aborted) return base;
         const maxChars = Math.min(config.maxInjectedChars, headroom * 4);
         const blocks: string[] = [];
         const whole: Array<{ index: number; text: string }> = [];
         let used = ENVELOPE_OVERHEAD;
-        if (workspaceText) {
-          blocks.push(workspaceText);
-          used += workspaceText.length;
-        }
         const timings = outcomes.map((outcome, index) => {
           const contributorId = contributors[index].id;
           const { status, text, durationMs, atomic }: Prepared =
@@ -486,6 +494,62 @@ export class UnifiedContextEngine implements ContextEngine {
     } catch {
       // The host can still submit the canonical turn if an integration is unavailable.
       return base;
+    }
+  }
+
+  /**
+   * Names and paths only, after contributor assembly. A memo hit still reaches here.
+   * Timeout or abort drops this block and keeps every contributor message already built.
+   */
+  private async appendWorkspace(
+    produced: { messages: Message[]; estimatedTokens: number },
+    params: Params,
+    started: number,
+  ): ReturnType<ContextEngine["assemble"]> {
+    const kept = produced.messages.filter((message) => !isWorkspaceEnvelope(message));
+    const result =
+      kept.length === produced.messages.length
+        ? produced
+        : { messages: kept, estimatedTokens: estimateTokens(kept) };
+    try {
+      const config = this.getConfig();
+      const { lifecycle } = this;
+      if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return result;
+      const promptMissing = params.prompt === undefined;
+      const prompt = params.prompt ?? "";
+      const run = lifecycle.capture.lookup(params);
+      if (run?.trigger === "memory") return result;
+      if (!promptMissing && (!prompt.trim() || isInternalTurn(prompt))) return result;
+      const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
+      const agentId =
+        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, params.sessionKey);
+      const available =
+        params.tokenBudget === undefined ? Infinity : params.tokenBudget - result.estimatedTokens;
+      if (available < config.minHeadroomTokens) return result;
+      const budgetMs = Math.max(0, Math.ceil(started + config.totalTimeoutMs - performance.now()));
+      const block = await prepareWorkspaceEnv({
+        config: config.workspaceEnv,
+        agentId,
+        prompt,
+        promptMissing,
+        messages: result.messages,
+        budgetMs,
+      });
+      if (lifecycle.disposed || !block) return result;
+      const fresh = this.getConfig();
+      if (!fresh.enabled || !fresh.workspaceEnv.enabled) return result;
+      const headroom =
+        params.tokenBudget === undefined ? Infinity : params.tokenBudget - result.estimatedTokens;
+      if (headroom < fresh.minHeadroomTokens) return result;
+      const maxChars = Math.min(fresh.maxInjectedChars, headroom * 4);
+      const envelope = buildEnvelope([block], maxChars, fresh.ephemeralCacheOptOut);
+      if (!envelope) return result;
+      return {
+        messages: [...result.messages, envelope.message],
+        estimatedTokens: result.estimatedTokens + estimateTokens([envelope.message]),
+      };
+    } catch {
+      return result;
     }
   }
 }

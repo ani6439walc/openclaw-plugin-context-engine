@@ -104,6 +104,7 @@
           },
           "envFiles": {
             "type": "array",
+            "maxItems": 32,
             "items": {
               "type": "string",
               "minLength": 1
@@ -112,21 +113,33 @@
           },
           "credentialPaths": {
             "type": "array",
+            "maxItems": 32,
             "items": {
               "type": "string",
               "minLength": 1
             },
             "default": []
           },
-          "includeComments": {
-            "type": "boolean",
-            "default": true
+          "triggerKeywords": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
           },
-          "maxCommentChars": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 256,
-            "default": 64
+          "labels": {
+            "type": "object",
+            "propertyNames": {
+              "pattern": "^[A-Z][A-Z0-9_]+$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "default": {}
           },
           "agents": {
             "type": "array",
