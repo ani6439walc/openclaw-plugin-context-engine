@@ -17,6 +17,8 @@ import {
   stripEnvelopes,
   isEnvelopeMessage,
   isNotesMessage,
+  isWorkspaceEnvMessage,
+  markWorkspaceEnv,
   markNotes,
   hasSameText,
   MIN_ENVELOPE_CHARS,
@@ -45,24 +47,6 @@ function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined
   return run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1];
 }
 
-function messageText(message: { content?: unknown }): string {
-  const { content } = message;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((block) => {
-      if (!block || typeof block !== "object" || !("text" in block)) return "";
-      const text = (block as { text?: unknown }).text;
-      return typeof text === "string" ? text : "";
-    })
-    .join("");
-}
-
-/** Workspace names travel in their own envelope, never inside the contributor memo. */
-function isWorkspaceEnvelope(message: Message): boolean {
-  const text = messageText(message as { content?: unknown });
-  return text.includes("[workspace_env]") && text.includes("<openclaw_turn_context");
-}
 type Status = TurnContextAttemptRecord["status"];
 type Prepared = { atomic?: boolean; status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
@@ -506,50 +490,68 @@ export class UnifiedContextEngine implements ContextEngine {
     params: Params,
     started: number,
   ): ReturnType<ContextEngine["assemble"]> {
-    const kept = produced.messages.filter((message) => !isWorkspaceEnvelope(message));
-    const result =
-      kept.length === produced.messages.length
-        ? produced
-        : { messages: kept, estimatedTokens: estimateTokens(kept) };
+    const dropMarked = (): { messages: Message[]; estimatedTokens: number } => {
+      if (!produced.messages.some((message) => isWorkspaceEnvMessage(message))) return produced;
+      const messages = produced.messages.filter((message) => !isWorkspaceEnvMessage(message));
+      return { messages, estimatedTokens: estimateTokens(messages) };
+    };
     try {
       const config = this.getConfig();
       const { lifecycle } = this;
-      if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return result;
+      if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled)
+        return dropMarked();
       const promptMissing = params.prompt === undefined;
       const prompt = params.prompt ?? "";
       const run = lifecycle.capture.lookup(params);
-      if (run?.trigger === "memory") return result;
-      if (!promptMissing && (!prompt.trim() || isInternalTurn(prompt))) return result;
+      if (run?.trigger === "memory") return dropMarked();
+      if (!promptMissing && (!prompt.trim() || isInternalTurn(prompt))) return dropMarked();
       const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
       const agentId =
         typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, params.sessionKey);
       const available =
-        params.tokenBudget === undefined ? Infinity : params.tokenBudget - result.estimatedTokens;
-      if (available < config.minHeadroomTokens) return result;
+        params.tokenBudget === undefined ? Infinity : params.tokenBudget - produced.estimatedTokens;
+      if (available < config.minHeadroomTokens) return produced;
       const budgetMs = Math.max(0, Math.ceil(started + config.totalTimeoutMs - performance.now()));
-      const block = await prepareWorkspaceEnv({
-        config: config.workspaceEnv,
-        agentId,
-        prompt,
-        promptMissing,
-        messages: result.messages,
-        budgetMs,
-      });
-      if (lifecycle.disposed || !block) return result;
+      const controller = lifecycle.begin(params.sessionId, run?.runId);
+      let block: string | undefined;
+      try {
+        block = await prepareWorkspaceEnv({
+          config: config.workspaceEnv,
+          agentId,
+          prompt,
+          promptMissing,
+          messages: produced.messages,
+          signal: controller.signal,
+          budgetMs,
+        });
+      } finally {
+        lifecycle.finish(controller);
+      }
+      if (lifecycle.disposed || !block) return dropMarked();
       const fresh = this.getConfig();
-      if (!fresh.enabled || !fresh.workspaceEnv.enabled) return result;
+      if (!fresh.enabled || !fresh.workspaceEnv.enabled) return dropMarked();
       const headroom =
-        params.tokenBudget === undefined ? Infinity : params.tokenBudget - result.estimatedTokens;
-      if (headroom < fresh.minHeadroomTokens) return result;
+        params.tokenBudget === undefined
+          ? Infinity
+          : params.tokenBudget - dropMarked().estimatedTokens;
+      if (headroom < fresh.minHeadroomTokens) return produced;
       const maxChars = Math.min(fresh.maxInjectedChars, headroom * 4);
       const envelope = buildEnvelope([block], maxChars, fresh.ephemeralCacheOptOut);
-      if (!envelope) return result;
+      if (!envelope) return dropMarked();
+      markWorkspaceEnv(envelope.message);
+      const index = produced.messages.findIndex((message) => isWorkspaceEnvMessage(message));
+      if (index >= 0) {
+        const messages = produced.messages.slice();
+        messages[index] = envelope.message;
+        return { messages, estimatedTokens: estimateTokens(messages) };
+      }
+      const base = dropMarked();
       return {
-        messages: [...result.messages, envelope.message],
-        estimatedTokens: result.estimatedTokens + estimateTokens([envelope.message]),
+        messages: [...base.messages, envelope.message],
+        estimatedTokens: base.estimatedTokens + estimateTokens([envelope.message]),
       };
     } catch {
-      return result;
+      return produced;
     }
   }
 }

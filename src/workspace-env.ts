@@ -1,4 +1,4 @@
-import { stat, readFile } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -19,19 +19,40 @@ export interface WorkspaceEnvConfig {
 }
 
 export interface WorkspaceEnvStat {
+  dev: number;
+  ino: number;
   mtimeMs: number;
   size: number;
   isFile(): boolean;
 }
 
+export interface WorkspaceEnvFile {
+  stat(): Promise<WorkspaceEnvStat>;
+  read(
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number,
+  ): Promise<{ bytesRead: number }>;
+  close(): Promise<void>;
+}
+
 export interface WorkspaceEnvIo {
+  /** Credential paths only. Env files use `open` so the read is bounded to that handle. */
   stat(filePath: string): Promise<WorkspaceEnvStat>;
-  readFile(filePath: string, encoding: "utf8"): Promise<string>;
+  open(filePath: string): Promise<WorkspaceEnvFile>;
 }
 
 const defaultIo: WorkspaceEnvIo = {
   stat: (filePath) => stat(filePath),
-  readFile: (filePath, encoding) => readFile(filePath, encoding),
+  async open(filePath) {
+    const handle = await open(filePath, "r");
+    return {
+      stat: () => handle.stat(),
+      read: (buffer, offset, length, position) => handle.read(buffer, offset, length, position),
+      close: () => handle.close(),
+    };
+  },
 };
 
 let ioOverride: WorkspaceEnvIo | undefined;
@@ -70,7 +91,8 @@ const MIN_PREFIX = 4;
 export const MAX_LISTED_PATHS = 32;
 export const MAX_TRIGGER_KEYWORDS = 32;
 export const MAX_LABEL_CHARS = 64;
-export const MAX_ENV_BYTES = 64 * 1024;
+export const MAX_ENV_FILE_BYTES = 64 * 1024;
+export const MAX_ENV_BYTES = MAX_ENV_FILE_BYTES;
 export const MAX_CACHE_ENTRIES = 64;
 export const MAX_SCAN_CHARS = 4096;
 
@@ -80,6 +102,8 @@ interface EnvName {
 }
 
 interface CacheEntry {
+  dev: number;
+  ino: number;
   mtimeMs: number;
   size: number;
   entries: EnvName[];
@@ -178,7 +202,7 @@ async function assembleWorkspaceEnv(
     if (!staticHit && !cache.has(filePath)) continue;
     files.push({
       filePath,
-      entries: await loadEnvNames(filePath, io, signal, staticHit),
+      entries: await loadEnvNames(filePath, config.credentialPaths, io, signal, staticHit),
     });
   }
   if (signal?.aborted) return;
@@ -206,28 +230,69 @@ function currentTurnParts(
   promptMissing: boolean,
   messages: readonly { role?: string; content?: unknown }[],
 ): string[] {
+  // A non-empty prompt is a new user turn even when it repeats the previous prompt text.
+  if (!promptMissing) return prompt ? [boundedText(prompt)] : [];
+  if (!inFlightToolLoop(messages)) return [];
+  const start = trailingLoopStart(messages);
   const parts: string[] = [];
-  if (!promptMissing && prompt) parts.push(prompt.slice(0, MAX_SCAN_CHARS));
-  let lastUser = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role !== "user") continue;
-    // Contributor and workspace envelopes are role "user" but are not the turn's prompt.
-    if (contentText(messages[i]?.content).includes("<openclaw_turn_context")) continue;
-    lastUser = i;
-    break;
-  }
-  const lastText = lastUser >= 0 ? contentText(messages[lastUser]?.content) : "";
-  // A new prompt is its own turn. Tool results count only after that user message,
-  // or during a prompt-less tool loop of the current turn.
-  const continuation = promptMissing || (lastUser >= 0 && lastText === prompt);
-  if (!continuation) return parts;
-  if (promptMissing && lastUser >= 0) parts.push(lastText.slice(0, MAX_SCAN_CHARS));
-  for (let i = lastUser >= 0 ? lastUser + 1 : 0; i < messages.length; i++) {
+  let userAt = start - 1;
+  while (userAt >= 0 && isContextEnvelope(messages[userAt])) userAt--;
+  const user = userAt >= 0 ? messages[userAt] : undefined;
+  if (user?.role === "user") parts.push(boundedText(user.content));
+  for (let i = start; i < messages.length; i++) {
     const role = messages[i]?.role;
     if (role !== "toolResult" && role !== "tool") continue;
-    parts.push(contentText(messages[i]?.content).slice(0, MAX_SCAN_CHARS));
+    parts.push(boundedText(messages[i]?.content));
   }
   return parts;
+}
+
+function inFlightToolLoop(messages: readonly { role?: string; content?: unknown }[]): boolean {
+  let sawTool = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = messages[i]?.role;
+    if (role === "tool" || role === "toolResult") {
+      sawTool = true;
+      continue;
+    }
+    if (!sawTool) return false;
+    if (role === "assistant") return hasToolCall(messages[i]);
+    return true;
+  }
+  return sawTool;
+}
+
+function trailingLoopStart(messages: readonly { role?: string; content?: unknown }[]): number {
+  let start = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = messages[i]?.role;
+    if (
+      role === "tool" ||
+      role === "toolResult" ||
+      (role === "assistant" && hasToolCall(messages[i]))
+    ) {
+      start = i;
+      continue;
+    }
+    break;
+  }
+  return start;
+}
+
+function hasToolCall(message: { content?: unknown } | undefined): boolean {
+  const content = message?.content;
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (block) =>
+      !!block &&
+      typeof block === "object" &&
+      (block.type === "toolCall" || block.type === "tool_use" || block.type === "functionCall"),
+  );
+}
+
+function isContextEnvelope(message: { role?: string; content?: unknown } | undefined): boolean {
+  if (message?.role !== "user") return false;
+  return boundedText(message.content, 80).includes("<openclaw_turn_context");
 }
 
 function keywordHit(text: string): boolean {
@@ -292,56 +357,94 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
+function boundedText(content: unknown, limit = MAX_SCAN_CHARS): string {
+  if (typeof content === "string") return content.slice(0, limit);
   if (!Array.isArray(content)) return "";
-  let text = "";
+  let out = "";
+  let left = limit;
   for (const block of content) {
-    if (typeof block === "string") text += block;
-    else if (
-      block &&
-      typeof block === "object" &&
-      "text" in block &&
-      typeof block.text === "string"
-    )
-      text += block.text;
-    text += "\n";
+    if (left <= 0) break;
+    const piece =
+      typeof block === "string"
+        ? block
+        : block && typeof block === "object" && "text" in block && typeof block.text === "string"
+          ? block.text
+          : "";
+    const take = piece.slice(0, left);
+    out += take;
+    left -= take.length;
   }
-  return text;
+  return out;
 }
 
 async function loadEnvNames(
   filePath: string,
+  creds: readonly string[],
   io: WorkspaceEnvIo,
   signal: AbortSignal | undefined,
   allowRead: boolean,
 ): Promise<EnvName[]> {
-  let st: WorkspaceEnvStat;
+  let fh: WorkspaceEnvFile | undefined;
   try {
-    st = await raceSignal(signal, io.stat(filePath));
+    fh = await raceSignal(signal, io.open(filePath));
+    const st = await raceSignal(signal, fh.stat());
+    if (!st.isFile()) {
+      cache.delete(filePath);
+      return [];
+    }
+    if (await sharesCredentialInode(st, creds, io, signal)) {
+      cache.delete(filePath);
+      return [];
+    }
+    const hit = touchCache(filePath);
+    if (
+      hit &&
+      hit.dev === st.dev &&
+      hit.ino === st.ino &&
+      hit.mtimeMs === st.mtimeMs &&
+      hit.size === st.size
+    )
+      return hit.entries;
+    if (!allowRead) {
+      cache.delete(filePath);
+      return [];
+    }
+    const buf = Buffer.allocUnsafe(MAX_ENV_FILE_BYTES);
+    const { bytesRead } = await raceSignal(signal, fh.read(buf, 0, MAX_ENV_FILE_BYTES, 0));
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const entries = parseEnvNames(text).map((name) => ({ name }));
+    rememberCache(filePath, {
+      dev: st.dev,
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      entries,
+    });
+    return entries;
   } catch {
     cache.delete(filePath);
     return [];
+  } finally {
+    await fh?.close().catch(() => {});
   }
-  if (!st.isFile() || st.size > MAX_ENV_BYTES) {
-    cache.delete(filePath);
-    return [];
+}
+
+async function sharesCredentialInode(
+  st: WorkspaceEnvStat,
+  creds: readonly string[],
+  io: WorkspaceEnvIo,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  if (!Number.isFinite(st.dev) || !Number.isFinite(st.ino)) return false;
+  for (const cred of creds) {
+    try {
+      const other = await raceSignal(signal, io.stat(cred));
+      if (other.dev === st.dev && other.ino === st.ino) return true;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
   }
-  const hit = touchCache(filePath);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.entries;
-  if (!allowRead) {
-    cache.delete(filePath);
-    return [];
-  }
-  let entries: EnvName[];
-  try {
-    const text = capUtf8(await raceSignal(signal, io.readFile(filePath, "utf8")), MAX_ENV_BYTES);
-    entries = parseEnvNames(text).map((name) => ({ name }));
-  } catch {
-    return [];
-  }
-  rememberCache(filePath, { mtimeMs: st.mtimeMs, size: st.size, entries });
-  return entries;
+  return false;
 }
 
 function touchCache(filePath: string): CacheEntry | undefined {
@@ -362,70 +465,81 @@ function rememberCache(filePath: string, entry: CacheEntry): void {
   }
 }
 
-/** Top-level `NAME=` only. Quoted multiline values are skipped, never stored. */
+const ASSIGN_KEY = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+
+/**
+ * Quote tracking follows every dotenv assignment. Only a top-level name outside
+ * an open quote, and only `^[A-Z][A-Z0-9_]+$`, is returned. Values are discarded.
+ */
 export function parseEnvNames(text: string): string[] {
-  const lines = text.replace(/^\uFEFF/, "").split(/\n/);
+  const src = text
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
   const names: string[] = [];
   const seen = new Set<string>();
-  let quote: '"' | "'" | null = null;
-  for (let line of lines) {
-    if (line.endsWith("\r")) line = line.slice(0, -1);
-    if (quote) {
-      quote = resumeQuote(line, quote);
+  let i = 0;
+  while (i < src.length) {
+    const nl = src.indexOf("\n", i);
+    const lineEnd = nl < 0 ? src.length : nl;
+    const assigned = assignmentAt(src.slice(i, lineEnd));
+    if (!assigned) {
+      i = lineEnd + 1;
       continue;
     }
-    const assigned = assignment(line);
-    if (!assigned || seen.has(assigned.name)) {
-      if (assigned) quote = unclosedQuote(assigned.value);
-      continue;
+    const closeAt = assigned.quote ? findClose(src, i + assigned.quoteAt, assigned.quote) : -1;
+    if (assigned.keep && !seen.has(assigned.name)) {
+      seen.add(assigned.name);
+      names.push(assigned.name);
     }
-    seen.add(assigned.name);
-    names.push(assigned.name);
-    quote = unclosedQuote(assigned.value);
+    if (closeAt >= 0) {
+      const next = src.indexOf("\n", closeAt);
+      i = next < 0 ? src.length : next + 1;
+    } else i = lineEnd + 1;
   }
   return names;
 }
 
-function assignment(line: string): { name: string; value: string } | undefined {
-  let rest = line.trim();
+function assignmentAt(
+  line: string,
+): { name: string; keep: boolean; quote: "'" | '"' | "`" | ""; quoteAt: number } | undefined {
+  const start = line.search(/\S/);
+  if (start < 0) return;
+  let rest = line.slice(start);
+  let base = start;
   if (rest.startsWith("#")) return;
-  if (rest.startsWith("export") && /^\s/.test(rest.slice(6))) rest = rest.slice(6).trim();
+  const exported = /^export\s+/.exec(rest);
+  if (exported) {
+    base += exported[0].length;
+    rest = rest.slice(exported[0].length);
+  }
   const eq = rest.indexOf("=");
   if (eq <= 0) return;
   const name = rest.slice(0, eq).trim();
-  if (!NAME_RE.test(name)) return;
-  return { name, value: rest.slice(eq + 1).trimStart() };
+  const valid = ASSIGN_KEY.test(name);
+  const after = rest.slice(eq + 1);
+  const value = after.trimStart();
+  const mark = value[0];
+  const quote = mark === "'" || mark === '"' || mark === "`" ? mark : "";
+  if (!valid && !quote) return;
+  return {
+    name,
+    keep: valid && NAME_RE.test(name),
+    quote,
+    quoteAt: quote ? base + eq + 1 + (after.length - value.length) : -1,
+  };
 }
 
-function unclosedQuote(value: string): '"' | "'" | null {
-  const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : "";
-  if (!quote) return null;
-  return closingIndex(value.slice(1), quote) === undefined ? quote : null;
-}
-
-function resumeQuote(line: string, quote: '"' | "'"): '"' | "'" | null {
-  return closingIndex(line, quote) === undefined ? quote : null;
-}
-
-function closingIndex(value: string, quote: '"' | "'"): number | undefined {
-  if (quote === "'") {
-    const at = value.indexOf("'");
-    return at < 0 ? undefined : at;
-  }
-  for (let i = 0; i < value.length; i++) {
-    if (value[i] === "\\") {
+function findClose(src: string, openAt: number, quote: "'" | '"' | "`"): number {
+  if (quote === "'" || quote === "`") return src.indexOf(quote, openAt + 1);
+  for (let i = openAt + 1; i < src.length; i++) {
+    if (src[i] === "\\") {
       i++;
       continue;
     }
-    if (value[i] === '"') return i;
+    if (src[i] === '"') return i;
   }
-  return undefined;
-}
-
-function capUtf8(text: string, maxBytes: number): string {
-  const bytes = Buffer.from(text);
-  if (bytes.length <= maxBytes) return text;
-  return bytes.subarray(0, maxBytes).toString("utf8");
+  return -1;
 }
 
 async function isRegularFile(

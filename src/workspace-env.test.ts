@@ -1,12 +1,23 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { parseEnv } from "node:util";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import plugin from "./index.js";
 import { UnifiedContextEngine } from "./engine.js";
+import { isWorkspaceEnvMessage } from "./envelope.js";
 import { TURN_CONTEXT_REGISTRY_SYMBOL, getOrCreateTurnContextRegistry } from "./registry.js";
 import {
+  MAX_ENV_FILE_BYTES,
   parseEnvNames,
   prepareWorkspaceEnv,
   resetWorkspaceEnvCache,
@@ -43,26 +54,61 @@ interface FakeFile {
   mtimeMs: number;
   size: number;
   file?: boolean;
+  dev?: number;
+  ino?: number;
 }
 
 function fakeIo(files: Record<string, FakeFile>) {
   const reads: string[] = [];
   const stats: string[] = [];
+  const readLengths: number[] = [];
+  let seq = 1;
+  const identity = (file: FakeFile) => {
+    if (file.dev === undefined) file.dev = 1;
+    if (file.ino === undefined) file.ino = seq++;
+    return { dev: file.dev, ino: file.ino };
+  };
   const io: WorkspaceEnvIo = {
     async stat(filePath) {
       stats.push(filePath);
       const file = files[filePath];
       if (!file) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-      return { mtimeMs: file.mtimeMs, size: file.size, isFile: () => file.file !== false };
+      return {
+        ...identity(file),
+        mtimeMs: file.mtimeMs,
+        size: file.size,
+        isFile: () => file.file !== false,
+      };
     },
-    async readFile(filePath) {
-      reads.push(filePath);
+    async open(filePath) {
       const file = files[filePath];
-      if (!file?.text || filePath.endsWith("ani.token")) throw new Error(`opened ${filePath}`);
-      return file.text;
+      if (!file) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      if (filePath.endsWith("ani.token")) throw new Error(`opened ${filePath}`);
+      const id = identity(file);
+      return {
+        async stat() {
+          return {
+            ...id,
+            mtimeMs: file.mtimeMs,
+            size: file.size,
+            isFile: () => file.file !== false,
+          };
+        },
+        async read(buffer, offset, length, position = 0) {
+          if (file.file === false || file.text === undefined) throw new Error(`read ${filePath}`);
+          reads.push(filePath);
+          readLengths.push(length);
+          const bytes = Buffer.from(file.text);
+          const start = position ?? 0;
+          const n = Math.max(0, Math.min(length, bytes.length - start));
+          bytes.copy(buffer, offset, start, start + n);
+          return { bytesRead: n };
+        },
+        async close() {},
+      };
     },
   };
-  return { io, reads, stats, files };
+  return { io, reads, stats, readLengths, files };
 }
 
 function cfg(extra: Partial<WorkspaceEnvConfig> = {}): WorkspaceEnvConfig {
@@ -123,6 +169,33 @@ it("parses quote-aware names and never emits a key hidden inside a multiline sec
     "lower_key=no",
   ].join("\n");
   expect(parseEnvNames(text)).toEqual(["REAL_KEY", "OTHER_KEY", "QUOTED", "ESCAPED", "NEXT_KEY"]);
+});
+
+function allowlisted(text: string): string[] {
+  return Object.keys(parseEnv(text))
+    .filter((key) => /^[A-Z][A-Z0-9_]+$/.test(key))
+    .sort();
+}
+
+it("tracks every dotenv quote before applying the uppercase allowlist", () => {
+  const fixtures = [
+    'lower="hello\nINNER_KEY=val\nend"\nREAL_KEY=1\n',
+    "tick=`hello\nFAKE_SECRET=1\nend`\nNEXT_KEY=1\n",
+    'export plain_key="a\nINNER_KEY=2\nb"\nUPPER_OK=1\n',
+    "_hidden=`x\nFAKE_SECRET=1\ny`\nA_B=ok\n",
+    'a.b="hello\nINNER_KEY=1\nend"\nOK=1\n',
+    "a-b='hello\nINNER_KEY=1\nend'\nOK=1\n",
+    '1KEY="hello\nINNER_KEY=1\nend"\nOK=1\n',
+    'A B="hello\nINNER=1\nend"\nOK=1\n',
+  ];
+  for (const fixture of fixtures) {
+    expect(parseEnvNames(fixture).sort()).toEqual(allowlisted(fixture));
+    expect(parseEnvNames(fixture)).not.toContain("INNER_KEY");
+    expect(parseEnvNames(fixture)).not.toContain("FAKE_SECRET");
+  }
+  const unclosed = 'lower="oops\nINNER_KEY=1\nOK=2\n';
+  expect(parseEnvNames(unclosed).sort()).toEqual(allowlisted(unclosed));
+  expect(parseEnvNames("tick=`oops\nFAKE_SECRET=1\nOK=2\n").sort()).toEqual(["FAKE_SECRET", "OK"]);
 });
 
 it("stays silent when disabled, for another agent, or on a cold casual chat", async () => {
@@ -357,33 +430,105 @@ it("scans only the current turn, each piece cut to 4096 characters", async () =>
   });
   expect(hit).toContain("WORKSPACE_TOKEN");
   expect(quiet.reads).toEqual([ENV]);
+
+  resetWorkspaceEnvCache();
+  const split = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
+  expect(
+    await prepareWorkspaceEnv({
+      config: cfg({ envFiles: [ENV] }),
+      prompt: "",
+      promptMissing: true,
+      messages: [
+        { role: "user", content: "hello" },
+        {
+          role: "toolResult",
+          content: [
+            { type: "text", text: "y".repeat(4096) },
+            { type: "text", text: "401" },
+          ],
+        },
+      ],
+      io: split.io,
+    }),
+  ).toBeUndefined();
+  expect(split.reads).toEqual([]);
 });
 
-it("fails open when files are missing, unreadable, oversized, or not regular files", async () => {
-  const dir = "/tmp/not-a-file";
-  const oversized = "x".repeat(70_000);
+it("does not rescan a previous turn when the next prompt repeats its text", async () => {
+  const text = `WORKSPACE_TOKEN=${CANARY}\n`;
+  const { io, reads } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
+  const done = [
+    { role: "user", content: "繼續" },
+    { role: "assistant", content: [{ type: "toolCall", id: "c" }] },
+    { role: "toolResult", content: "401" },
+    { role: "assistant", content: "done" },
+  ];
+  expect(await render("繼續", io, {}, done)).toBeUndefined();
+  const inflight = done.slice(0, 3);
+  expect(await render("繼續", io, {}, inflight)).toBeUndefined();
+  expect(reads).toEqual([]);
+  const hit = await render("", io, {}, inflight, "example", true);
+  expect(hit).toContain("WORKSPACE_TOKEN");
+  expect(hit).not.toContain(CANARY);
+});
+
+it("drops names that exist only inside a quoted multiline value, including the cache", async () => {
+  const text = [
+    'lower="hello',
+    "INNER_KEY=val",
+    'end"',
+    "tick=`hello",
+    "FAKE_SECRET=1",
+    "end`",
+    "REAL_KEY=1",
+  ].join("\n");
+  const { io } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: Buffer.byteLength(text) } });
+  const block = await render("401", io);
+  expect(block).toContain("REAL_KEY");
+  expect(block).not.toContain("INNER_KEY");
+  expect(block).not.toContain("FAKE_SECRET");
+  expect(block).not.toContain("lower");
+  expect(await render("INNER_KEY", io)).toBeUndefined();
+  expect(await render("FAKE_SECRET", io)).toBeUndefined();
+});
+
+it("rejects an env file that shares a credential inode and does not read it", async () => {
+  const text = "ONLY_IN_SECRET=1\nOK_NAME=1\n";
   const { io, reads } = fakeIo({
+    "/app/.env": { text, mtimeMs: 1, size: text.length, dev: 7, ino: 9 },
+    "/secret": { text: "hidden", mtimeMs: 1, size: 4, dev: 7, ino: 9 },
+  });
+  const block = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: ["/app/.env"], credentialPaths: ["/secret"] }),
+    prompt: "401",
+    messages: [],
+    io,
+  });
+  expect(reads).toEqual([]);
+  expect(block ?? "").not.toContain("ONLY_IN_SECRET");
+  expect(block ?? "").not.toContain("OK_NAME");
+});
+
+it("fails open on missing or non-files and parses only the first 64 KiB", async () => {
+  const dir = "/tmp/not-a-file";
+  const head = "HEAD_KEY=1\n";
+  const oversized = head + "x".repeat(MAX_ENV_FILE_BYTES) + "\nTAIL_KEY=1\n";
+  const { io, reads, readLengths } = fakeIo({
     [dir]: { mtimeMs: 1, size: 1, file: false, text: CANARY },
     [ENV]: { text: `FOO_BAR=${CANARY}`, mtimeMs: 1, size: 10 },
-    "/huge.env": { text: oversized, mtimeMs: 1, size: 65_537 },
+    "/huge.env": { text: oversized, mtimeMs: 1, size: Buffer.byteLength(oversized) },
   });
-  const opened: string[] = [];
-  const inner = io.readFile.bind(io);
-  io.readFile = async (filePath) => {
-    opened.push(filePath);
-    if (filePath === "/huge.env") throw new Error("should not read");
-    return inner(filePath, "utf8");
-  };
-  await expect(
-    prepareWorkspaceEnv({
-      config: cfg({ envFiles: ["/missing/.env", dir, "/huge.env", ENV], credentialPaths: [dir] }),
-      prompt: "401",
-      messages: [],
-      io,
-    }),
-  ).resolves.toContain("FOO_BAR");
-  expect(opened).toEqual([ENV]);
-  expect(reads).not.toContain("/huge.env");
+  const block = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: ["/missing/.env", dir, "/huge.env", ENV], credentialPaths: [dir] }),
+    prompt: "401",
+    messages: [],
+    io,
+  });
+  expect(block).toContain("FOO_BAR");
+  expect(block).toContain("HEAD_KEY");
+  expect(block).not.toContain("TAIL_KEY");
+  expect(reads).toEqual(["/huge.env", ENV]);
+  expect(readLengths).toEqual([MAX_ENV_FILE_BYTES, MAX_ENV_FILE_BYTES]);
   expect(reads).not.toContain(dir);
 });
 
@@ -449,7 +594,11 @@ it("bounds a long inventory on one block", async () => {
   expect(reads.every((file) => file.endsWith(".env"))).toBe(true);
 });
 
-function boot(config: Record<string, unknown>, current?: () => unknown): UnifiedContextEngine {
+function boot(
+  config: Record<string, unknown>,
+  current?: () => unknown,
+  hooks?: { dispose?: () => void },
+): UnifiedContextEngine {
   let engine!: UnifiedContextEngine;
   const api = {
     runtime: {
@@ -471,7 +620,11 @@ function boot(config: Record<string, unknown>, current?: () => unknown): Unified
       engine = factory({ workspaceDir: "/factory" });
     },
     on: () => {},
-    lifecycle: { onDispose: () => {} },
+    lifecycle: {
+      onDispose: (fn: () => void) => {
+        if (hooks) hooks.dispose = fn;
+      },
+    },
     agent: { events: { registerAgentEventSubscription: () => {} } },
   };
   plugin.register!(api as unknown as OpenClawPluginApi);
@@ -595,11 +748,23 @@ it("isolates turns, follows a same-turn tool result after a memo hit, and honors
   const reads: string[] = [];
   setWorkspaceEnvIoForTests({
     async stat() {
-      return { mtimeMs: 1, size: 32, isFile: () => true };
+      return { dev: 1, ino: 1, mtimeMs: 1, size: 32, isFile: () => true };
     },
-    async readFile(filePath) {
-      reads.push(filePath);
-      return `# ${COMMENT_CANARY}\nUNIFI_API_KEY=${CANARY}\n`;
+    async open(filePath) {
+      return {
+        async stat() {
+          return { dev: 1, ino: 2, mtimeMs: 1, size: 32, isFile: () => true };
+        },
+        async read(buffer, offset, length) {
+          reads.push(filePath);
+          const text = `# ${COMMENT_CANARY}\nUNIFI_API_KEY=${CANARY}\n`;
+          const bytes = Buffer.from(text);
+          const n = Math.min(length, bytes.length);
+          bytes.copy(buffer, offset, 0, n);
+          return { bytesRead: n };
+        },
+        async close() {},
+      };
     },
   });
   let live: Record<string, unknown> = {
@@ -683,9 +848,7 @@ it("isolates turns, follows a same-turn tool result after a memo hit, and honors
 it("skips only workspaceEnv when its budget expires and still returns contributors", async () => {
   setWorkspaceEnvIoForTests({
     stat: () => new Promise(() => {}),
-    readFile: async () => {
-      throw new Error("read");
-    },
+    open: () => new Promise(() => {}),
   });
   const engine = boot({
     workspaceEnv: { enabled: true, envFiles: ["/app/.env"] },
@@ -725,7 +888,7 @@ it("puts workspace names in their own envelope beside other contributors", async
   const result = await engine.assemble({
     sessionId: "tools",
     sessionKey: "agent:example:main",
-    prompt: "what happened",
+    prompt: "401",
     messages: [
       { role: "user", content: "what happened" },
       {
@@ -749,4 +912,142 @@ it("puts workspace names in their own envelope beside other contributors", async
   expect(
     texts.some((text) => text.includes("[workspace_env]") && !text.includes("skill_harness")),
   ).toBe(true);
+});
+
+it("keeps ordinary messages that mention workspace markers", async () => {
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, "REAL_KEY=1\n");
+  const tool = {
+    role: "toolResult" as const,
+    toolCallId: "t",
+    content: [
+      {
+        type: "text" as const,
+        text: 'saw [workspace_env] and <openclaw_turn_context version="1"> in a normal result',
+      },
+    ],
+  };
+  const off = boot({});
+  const disabled = await off.assemble({
+    sessionId: "mention-off",
+    sessionKey: "agent:example:main",
+    prompt: "hello",
+    messages: [tool] as never,
+  });
+  expect(disabled.messages).toContain(tool);
+
+  const on = boot({ workspaceEnv: { enabled: true, envFiles: [envPath] } });
+  const casual = await on.assemble({
+    sessionId: "mention-on",
+    sessionKey: "agent:example:main",
+    prompt: "hello",
+    messages: [tool] as never,
+  });
+  expect(casual.messages).toContain(tool);
+  expect(body(casual.messages)).not.toContain("[workspace_env] (names");
+
+  const triggered = await on.assemble({
+    sessionId: "mention-hit",
+    sessionKey: "agent:example:main",
+    prompt: "401",
+    messages: [tool] as never,
+  });
+  expect(triggered.messages).toContain(tool);
+  expect(triggered.messages.some((message) => isWorkspaceEnvMessage(message))).toBe(true);
+});
+
+it("replaces a same-turn workspace envelope in place and strips it on the next turn", async () => {
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, "REAL_KEY=1\n");
+  const engine = boot({ workspaceEnv: { enabled: true, envFiles: [envPath] } });
+  const session = { sessionId: "pos", sessionKey: "agent:example:main" };
+  const first = await engine.assemble({
+    ...session,
+    prompt: "401",
+    messages: [{ role: "user", content: "go" }] as never,
+  });
+  const markedAt = first.messages.findIndex((message) => isWorkspaceEnvMessage(message));
+  expect(markedAt).toBe(first.messages.length - 1);
+  const tool = { role: "toolResult", toolCallId: "c", content: "401" };
+  const second = await engine.assemble({
+    ...session,
+    prompt: undefined,
+    messages: [
+      ...first.messages,
+      { role: "assistant", content: [{ type: "toolCall", id: "c" }] },
+      tool,
+    ] as never,
+  });
+  const again = second.messages.findIndex((message) => isWorkspaceEnvMessage(message));
+  expect(again).toBe(markedAt);
+  expect(second.messages.indexOf(tool as never)).toBeGreaterThan(again);
+  const third = await engine.assemble({
+    ...session,
+    prompt: "the weather looks clear",
+    messages: second.messages,
+  });
+  expect(third.messages.some((message) => isWorkspaceEnvMessage(message))).toBe(false);
+  expect(body(third.messages)).not.toContain("[workspace_env]");
+  expect(third.messages).toContain(tool);
+});
+
+it("rejects symlink and hardlink aliases of a credential file", async () => {
+  const dir = tempDir();
+  const cred = path.join(dir, "ani.token");
+  const link = path.join(dir, "link.env");
+  const hard = path.join(dir, "hard.env");
+  writeFileSync(cred, "ONLY_IN_SECRET=1\n");
+  symlinkSync(cred, link);
+  linkSync(cred, hard);
+  const viaLink = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: [link], credentialPaths: [cred] }),
+    prompt: "401",
+    messages: [],
+  });
+  expect(viaLink ?? "").not.toContain("ONLY_IN_SECRET");
+  resetWorkspaceEnvCache();
+  const viaHard = await prepareWorkspaceEnv({
+    config: cfg({ envFiles: [hard], credentialPaths: [cred] }),
+    prompt: "401",
+    messages: [],
+  });
+  expect(viaHard ?? "").not.toContain("ONLY_IN_SECRET");
+});
+
+it("aborts workspace I/O when the session lifecycle ends and keeps contributors", async () => {
+  const hooks: { dispose?: () => void } = {};
+  setWorkspaceEnvIoForTests({
+    stat: () => new Promise(() => {}),
+    open: () =>
+      new Promise(() => {
+        hooks.dispose?.();
+      }),
+  });
+  const engine = boot(
+    {
+      workspaceEnv: { enabled: true, envFiles: ["/app/.env"] },
+      totalTimeoutMs: 20_000,
+      contributorTimeoutMs: 20_000,
+    },
+    undefined,
+    hooks,
+  );
+  getOrCreateTurnContextRegistry().register({
+    id: "keep",
+    priority: 10,
+    prepareTurnContext: async () => ({ ephemeralContext: "KEEP-CONTRIBUTOR" }),
+  });
+  const started = Date.now();
+  const result = await engine.assemble({
+    sessionId: "abort-life",
+    sessionKey: "agent:example:main",
+    prompt: "401",
+    messages: [],
+  });
+  expect(Date.now() - started).toBeLessThan(4000);
+  const rendered = body(result.messages);
+  expect(rendered).toContain("KEEP-CONTRIBUTOR");
+  expect(rendered).not.toContain("[workspace_env]");
 });
