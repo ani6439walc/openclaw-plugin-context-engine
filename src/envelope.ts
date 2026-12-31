@@ -41,6 +41,19 @@ export function isEnvelopeMessage(msg: AgentMessage) {
 const built = new WeakSet<AgentMessage>();
 /** Built here. The text alone does not show that, because a person can type the same tags. */
 export const isOwnEnvelope = (msg: AgentMessage) => built.has(msg);
+/** Non-enumerable. The host keeps the object; text that mentions the tags is not this marker. */
+export const WORKSPACE_ENV_MARKER = Symbol.for("openclaw.contextEngine.workspaceEnv");
+export function markWorkspaceEnv(msg: AgentMessage): AgentMessage {
+  Object.defineProperty(msg, WORKSPACE_ENV_MARKER, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+  });
+  return msg;
+}
+export function isWorkspaceEnvMessage(msg: object): boolean {
+  return (msg as { [WORKSPACE_ENV_MARKER]?: unknown })[WORKSPACE_ENV_MARKER] === true;
+}
 // A field on the message, not its text: contributor output may contain the same tags. The
 // host keeps it on replayed messages and does not send it to the provider.
 const NOTES = "contextEngineNotes";
@@ -54,8 +67,22 @@ export function isNotesMessage(msg: AgentMessage) {
 export function hasSameText(msg: AgentMessage, other: AgentMessage) {
   return userText(msg) === userText(other);
 }
+/** A synthetic envelope this process marked. Quoted tag text is not enough. */
+export function isSyntheticEnvelope(msg: object): boolean {
+  return (
+    isOwnEnvelope(msg as AgentMessage) ||
+    isWorkspaceEnvMessage(msg) ||
+    isNotesMessage(msg as AgentMessage)
+  );
+}
+
+/**
+ * Drops synthetic turn-context envelopes on a contributor memo miss.
+ * Same-array when nothing is marked, so a replayed history keeps its identity.
+ */
 export function stripEnvelopes(messages: AgentMessage[]) {
-  return messages.filter((msg) => !isEnvelopeMessage(msg));
+  if (!messages.some((msg) => isSyntheticEnvelope(msg))) return messages;
+  return messages.filter((msg) => !isSyntheticEnvelope(msg));
 }
 
 export function buildEnvelope(

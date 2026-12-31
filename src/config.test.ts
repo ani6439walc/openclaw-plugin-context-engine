@@ -27,6 +27,12 @@ it("applies the manifest defaults without sharing mutable values", () => {
       enabled: false,
       profiles: { "grok-4.7": "grok", "muse-spark-1.3": "muse" },
     },
+    workspaceEnv: {
+      enabled: false,
+      envFiles: [],
+      credentialPaths: [],
+      labels: {},
+    },
     enabled: true,
     contributorTimeoutMs: 23000,
     totalTimeoutMs: 25000,
@@ -38,7 +44,13 @@ it("applies the manifest defaults without sharing mutable values", () => {
     debugPerfTiming: false,
   });
   config.disabledContributors.push("first");
+  config.workspaceEnv.envFiles.push("/tmp/a.env");
+  config.workspaceEnv.credentialPaths.push("/tmp/cred");
+  config.workspaceEnv.labels!.LEAKED_NAME = "nope";
   expect(parseConfig().disabledContributors).toEqual([]);
+  expect(parseConfig().workspaceEnv.envFiles).toEqual([]);
+  expect(parseConfig().workspaceEnv.credentialPaths).toEqual([]);
+  expect(parseConfig().workspaceEnv.labels).toEqual({});
 });
 it.each([
   { unknown: true },
@@ -68,6 +80,23 @@ it.each([
   { modelGuidance: { profiles: { "grok 4.7": "grok" } } },
   { modelGuidance: { profiles: { "grok-4.7": "claude" } } },
   { modelGuidance: { prompt: "text" } },
+  { workspaceEnv: null },
+  { workspaceEnv: { enabled: "yes" } },
+  { workspaceEnv: { unknown: true } },
+  { workspaceEnv: { envFiles: [1] } },
+  { workspaceEnv: { envFiles: [""] } },
+  { workspaceEnv: { credentialPaths: "x" } },
+  { workspaceEnv: { includeComments: true } },
+  { workspaceEnv: { maxCommentChars: 64 } },
+  { workspaceEnv: { labels: { "not-a-name": "x" } } },
+  { workspaceEnv: { labels: { UNIFI_API_KEY: "" } } },
+  { workspaceEnv: { labels: { UNIFI_API_KEY: "x".repeat(65) } } },
+  { workspaceEnv: { triggerKeywords: [""] } },
+  { workspaceEnv: { triggerKeywords: ["x".repeat(65)] } },
+  { workspaceEnv: { envFiles: Array.from({ length: 33 }, (_, i) => `/tmp/e/${i}`) } },
+  { workspaceEnv: { credentialPaths: Array.from({ length: 33 }, (_, i) => `/tmp/c/${i}`) } },
+  { workspaceEnv: { agents: [] } },
+  { workspaceEnv: { agents: ["Main"] } },
 ])("rejects invalid configuration %j", (input) => {
   expect(() => parseConfig(input)).toThrow();
   expect(configSchema.safeParse!(input).success).toBe(false);
@@ -90,6 +119,33 @@ it("accepts boundary values and valid individual timeout overrides", () => {
     };
     expect(parseConfig(input)).toEqual({ ...parseConfig(), ...input });
   }
+  expect(
+    parseConfig({
+      workspaceEnv: {
+        enabled: true,
+        envFiles: ["/tmp/a.env"],
+        credentialPaths: ["/tmp/creds/token"],
+        triggerKeywords: ["unifi"],
+        labels: { UNIFI_API_KEY: "Unifi controller" },
+        agents: ["main"],
+      },
+    }).workspaceEnv,
+  ).toEqual({
+    enabled: true,
+    envFiles: ["/tmp/a.env"],
+    credentialPaths: ["/tmp/creds/token"],
+    triggerKeywords: ["unifi"],
+    labels: { UNIFI_API_KEY: "Unifi controller" },
+    agents: ["main"],
+  });
+  expect(() =>
+    parseConfig({
+      workspaceEnv: {
+        envFiles: ["/tmp/a/../secret.env"],
+        credentialPaths: ["/tmp/secret.env"],
+      },
+    }),
+  ).toThrow(/must not overlap/);
 });
 
 it("validates every nested compaction bound, integer field, and boolean", () => {

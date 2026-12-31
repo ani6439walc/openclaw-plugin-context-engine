@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { buildEnvelope, stripEnvelopes, estimateTokens } from "./envelope.js";
+import { buildEnvelope, markWorkspaceEnv, stripEnvelopes, estimateTokens } from "./envelope.js";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 
 function freeze(value: unknown): void {
@@ -44,16 +44,24 @@ it("counts the complete envelope towards the cap and preserves UTF-16 code point
   }
   expect(buildEnvelope([" "], 1000, false)).toBeUndefined();
 });
-it("strips raw and timestamped envelopes from user blocks or strings, preserving other roles", () => {
-  const text =
-    '[Sat 2026-12-05 14:00 GMT+8] <openclaw_turn_context version="1">a</openclaw_turn_context>';
-  const keep: AgentMessage = { role: "user", content: "history", timestamp: 1 };
-  const messages: AgentMessage[] = [
-    keep,
-    { role: "user", content: text, timestamp: 1 },
-    { role: "user", content: [{ type: "text", text }], timestamp: 1 },
-  ];
-  expect(stripEnvelopes(messages)).toEqual([keep]);
-  expect(messages).toHaveLength(3);
-  expect(estimateTokens([keep])).toBe(2);
+it("strips marked synthetic envelopes and keeps a user message that only quotes the tags", () => {
+  const quoted: AgentMessage = {
+    role: "user",
+    content:
+      '[Sat 2026-12-05 14:00 GMT+8] <openclaw_turn_context version="1">a</openclaw_turn_context>',
+    timestamp: 1,
+  };
+  const tool = {
+    role: "toolResult",
+    toolCallId: "t",
+    content: [{ type: "text", text: quoted.content }],
+  } as AgentMessage;
+  const synthetic = buildEnvelope(["secret"], 1000, false)!.message;
+  const marked = markWorkspaceEnv({ role: "user", content: "workspace", timestamp: 2 });
+  const messages = [quoted, tool, synthetic, marked];
+  expect(stripEnvelopes(messages)).toEqual([quoted, tool]);
+  const plain = [quoted, tool];
+  expect(stripEnvelopes(plain)).toBe(plain);
+  expect(messages).toHaveLength(4);
+  expect(estimateTokens([quoted])).toBeGreaterThan(0);
 });

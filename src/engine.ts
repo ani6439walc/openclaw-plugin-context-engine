@@ -17,12 +17,15 @@ import {
   stripEnvelopes,
   isEnvelopeMessage,
   isNotesMessage,
+  isWorkspaceEnvMessage,
+  markWorkspaceEnv,
   markNotes,
   hasSameText,
   MIN_ENVELOPE_CHARS,
   ENVELOPE_OVERHEAD,
 } from "./envelope.js";
 import { modelGuidance } from "./model-guidance.js";
+import { prepareWorkspaceEnv } from "./workspace-env.js";
 import {
   hashTurnPrompt,
   type TurnContextAttemptRecord,
@@ -43,6 +46,7 @@ function providerId(settings: Params["runtimeSettings"]): string | undefined {
 function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined {
   return run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1];
 }
+
 type Status = TurnContextAttemptRecord["status"];
 type Prepared = { atomic?: boolean; status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
@@ -304,6 +308,16 @@ export class UnifiedContextEngine implements ContextEngine {
     params: Params,
     reserve: (headroom: number) => number = () => 0,
   ): ReturnType<ContextEngine["assemble"]> {
+    const started = performance.now();
+    const produced = await this.assembleRegistered(params, reserve);
+    return this.appendWorkspace(produced, params, started);
+  }
+
+  /** Contributor fan-out and its memo. Workspace env is applied after every return. */
+  private async assembleRegistered(
+    params: Params,
+    reserve: (headroom: number) => number = () => 0,
+  ): ReturnType<ContextEngine["assemble"]> {
     let base = { messages: params.messages, estimatedTokens: 0 };
     try {
       const config = this.getConfig();
@@ -322,9 +336,12 @@ export class UnifiedContextEngine implements ContextEngine {
         const messages = projectCompactedMessages(params.messages, state, params);
         return { messages, estimatedTokens: estimateTokens(messages) };
       }
+      // A promptless re-assemble is still this turn: keep a marked envelope for in-place refresh.
+      // A new user prompt is a memo miss and drops only marked synthetic envelopes, not quoted text.
+      const replay = Boolean(memo) || params.prompt === undefined;
       const messages = appendCompactionSummaryRecallHint(
         projectCompactedMessages(
-          memo ? params.messages : stripEnvelopes(params.messages),
+          replay ? params.messages : stripEnvelopes(params.messages),
           state,
           params,
         ),
@@ -362,6 +379,9 @@ export class UnifiedContextEngine implements ContextEngine {
         return base;
       }
       const contributors = registered.filter((c) => !config.disabledContributors.includes(c.id));
+      const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
+      const agentId =
+        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, sessionKey);
       if (contributors.length === 0) {
         remember(null);
         return base;
@@ -380,7 +400,7 @@ export class UnifiedContextEngine implements ContextEngine {
         assemblyId,
         sessionId,
         sessionKey,
-        agentId: agentIdOf(run, sessionKey),
+        agentId,
         prompt,
         messages,
         tokenBudget,
@@ -461,6 +481,80 @@ export class UnifiedContextEngine implements ContextEngine {
     } catch {
       // The host can still submit the canonical turn if an integration is unavailable.
       return base;
+    }
+  }
+
+  /**
+   * Names and paths only, after contributor assembly. A memo hit still reaches here.
+   * Timeout or abort drops this block and keeps every contributor message already built.
+   */
+  private async appendWorkspace(
+    produced: { messages: Message[]; estimatedTokens: number },
+    params: Params,
+    started: number,
+  ): ReturnType<ContextEngine["assemble"]> {
+    const dropMarked = (): { messages: Message[]; estimatedTokens: number } => {
+      if (!produced.messages.some((message) => isWorkspaceEnvMessage(message))) return produced;
+      const messages = produced.messages.filter((message) => !isWorkspaceEnvMessage(message));
+      return { messages, estimatedTokens: estimateTokens(messages) };
+    };
+    try {
+      const config = this.getConfig();
+      const { lifecycle } = this;
+      if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled)
+        return dropMarked();
+      const promptMissing = params.prompt === undefined;
+      const prompt = params.prompt ?? "";
+      const run = lifecycle.capture.lookup(params);
+      if (run?.trigger === "memory") return dropMarked();
+      if (!promptMissing && (!prompt.trim() || isInternalTurn(prompt))) return dropMarked();
+      const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
+      const agentId =
+        typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, params.sessionKey);
+      const available =
+        params.tokenBudget === undefined ? Infinity : params.tokenBudget - produced.estimatedTokens;
+      if (available < config.minHeadroomTokens) return produced;
+      const budgetMs = Math.max(0, Math.ceil(started + config.totalTimeoutMs - performance.now()));
+      const controller = lifecycle.begin(params.sessionId, run?.runId);
+      let block: string | undefined;
+      try {
+        block = await prepareWorkspaceEnv({
+          config: config.workspaceEnv,
+          agentId,
+          prompt,
+          promptMissing,
+          messages: produced.messages,
+          signal: controller.signal,
+          budgetMs,
+        });
+      } finally {
+        lifecycle.finish(controller);
+      }
+      if (lifecycle.disposed || !block) return dropMarked();
+      const fresh = this.getConfig();
+      if (!fresh.enabled || !fresh.workspaceEnv.enabled) return dropMarked();
+      const headroom =
+        params.tokenBudget === undefined
+          ? Infinity
+          : params.tokenBudget - dropMarked().estimatedTokens;
+      if (headroom < fresh.minHeadroomTokens) return produced;
+      const maxChars = Math.min(fresh.maxInjectedChars, headroom * 4);
+      const envelope = buildEnvelope([block], maxChars, fresh.ephemeralCacheOptOut);
+      if (!envelope) return dropMarked();
+      markWorkspaceEnv(envelope.message);
+      const index = produced.messages.findIndex((message) => isWorkspaceEnvMessage(message));
+      if (index >= 0) {
+        const messages = produced.messages.slice();
+        messages[index] = envelope.message;
+        return { messages, estimatedTokens: estimateTokens(messages) };
+      }
+      const base = dropMarked();
+      return {
+        messages: [...base.messages, envelope.message],
+        estimatedTokens: base.estimatedTokens + estimateTokens([envelope.message]),
+      };
+    } catch {
+      return produced;
     }
   }
 }

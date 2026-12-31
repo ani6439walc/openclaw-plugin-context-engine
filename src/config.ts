@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { buildJsonPluginConfigSchema, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { ModelGuidanceConfig } from "./model-guidance.js";
+import { normalizeWorkspaceEnv, type WorkspaceEnvConfig } from "./workspace-env.js";
 
 const manifest = JSON.parse(
   readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
@@ -29,6 +30,7 @@ export interface CompactionConfig {
 export interface EngineConfig {
   compaction: CompactionConfig;
   modelGuidance: ModelGuidanceConfig;
+  workspaceEnv: WorkspaceEnvConfig;
   enabled: boolean;
   contributorTimeoutMs: number;
   totalTimeoutMs: number;
@@ -41,7 +43,7 @@ export interface EngineConfig {
 }
 
 const schema = buildJsonPluginConfigSchema(manifest.configSchema, {
-  cacheKey: "context-engine:model-guidance-v1",
+  cacheKey: "context-engine:workspace-env-v2",
 });
 
 export function parseConfig(input: unknown = {}): EngineConfig {
@@ -62,6 +64,7 @@ export function parseConfig(input: unknown = {}): EngineConfig {
   if (config.totalTimeoutMs < config.contributorTimeoutMs) {
     throw new Error("totalTimeoutMs must be at least contributorTimeoutMs");
   }
+  config.workspaceEnv = normalizeWorkspaceEnv(config.workspaceEnv);
   return config;
 }
 
