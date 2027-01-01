@@ -4,3 +4,6 @@ allowBuilds:
   koffi: true
   openclaw: true
   protobufjs: true
+minimumReleaseAgeExclude:
+  - "@openclaw/ai@2026.12.27"
+  - openclaw@2026.12.27
