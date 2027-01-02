@@ -242,10 +242,14 @@ export class UnifiedContextEngine implements ContextEngine {
    */
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
     // Replayed messages can hold earlier notes, even if guidance does not apply any more.
+    // Notes before the latest compactionSummary belong to pre-compaction history and are
+    // dropped rather than anchored in-place, so placement always uses the same compaction boundary.
     const placed = params.messages.findLastIndex(isNotesMessage);
-    const kept = placed < 0 ? undefined : params.messages[placed];
-    const messages = kept ? params.messages.filter((m) => !isNotesMessage(m)) : params.messages;
-    const rest = kept ? { ...params, messages } : params;
+    const summaryIndex = params.messages.findLastIndex((m) => m.role === "compactionSummary");
+    const hasNotes = placed >= 0;
+    const kept = placed > summaryIndex ? params.messages[placed] : undefined;
+    const messages = hasNotes ? params.messages.filter((m) => !isNotesMessage(m)) : params.messages;
+    const rest = hasNotes ? { ...params, messages } : params;
     const replaying = params.prompt === undefined;
     const { note: candidate, turn } = this.prepareNote(rest);
     // Notes that are there already went before the current message.
