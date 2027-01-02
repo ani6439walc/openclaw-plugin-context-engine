@@ -1038,3 +1038,60 @@ it("does not duplicate a memoized contributor envelope after host clone, timesta
     expect(retry.messages[i]).toBe(retryInput[i]);
   }
 });
+
+it("resets contributor memo baseline when compactionSummary is replaced (1->1)", async () => {
+  const { engine, add, capture, hook } = setup();
+  add("hindsight-memory", async () => ({ ephemeralContext: "SAME-MEMO" }));
+
+  const summaryA = {
+    role: "compactionSummary",
+    summary: "Summary A",
+    tokensBefore: 5000,
+    timestamp: 1,
+  };
+  const summaryB = {
+    role: "compactionSummary",
+    summary: "Summary B",
+    tokensBefore: 6000,
+    timestamp: 2,
+  };
+
+  // Turn 1 emits env1 after summaryA.
+  capture("r1");
+  const t1 = await engine.assemble({ ...params, prompt: "first", messages: [summaryA] as never });
+  const env1 = t1.messages[1]!;
+  hook("agent_end", { success: true }, { ...identity, runId: "r1" });
+
+  // Turn 2 emits env2 with identical text while env1 sits after summaryA (baseline=1, summary=A).
+  capture("r2");
+  const t2 = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryA, env1] as never,
+  });
+  const env2 = t2.messages[2]!;
+  const rawEnv2 = (env2 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const clonedEnv2 = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv2}` }],
+    timestamp: 3,
+  };
+
+  // Replacing summaryA with summaryB (1->1) while retaining cloned env2 must NOT duplicate.
+  const replacedRetained = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, clonedEnv2] as never,
+  });
+  expect(replacedRetained.messages).toEqual([summaryB, clonedEnv2]);
+
+  // Replacing summaryA with summaryB (1->1) while omitting env2 MUST replay env2.
+  const replacedOmitted = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB] as never,
+  });
+  expect(replacedOmitted.messages).toEqual([summaryB, env2]);
+  expect(replacedOmitted.messages[1]).toBe(env2);
+});

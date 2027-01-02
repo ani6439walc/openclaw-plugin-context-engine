@@ -1573,4 +1573,121 @@ it("does not duplicate workspaceEnv when OpenClaw clones, timestamps, and merges
     expect(injected.messages[i]).toBe(nextTurnPromptless[i]);
   }
   expect(isWorkspaceEnvMessage(injected.messages.at(-1)!)).toBe(true);
+
+  // Noncanonical header line (extra text on the same line) must NOT suppress a valid trigger.
+  const noncanonicalHeader = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: ws.content[0].text.replace(
+          "[workspace_env] (names/paths only; never print values)",
+          "[workspace_env] (names/paths only; never print values) extra-same-line",
+        ),
+      },
+    ],
+    timestamp: 4,
+  };
+  const noncanonicalPromptless = [
+    u0,
+    noncanonicalHeader,
+    { role: "assistant", content: [{ type: "toolCall", id: "c3" }] },
+    { role: "toolResult", toolCallId: "c3", content: "HTTP 401 Unauthorized" },
+  ];
+  const noncanonicalOut = await freshEngine.assemble({
+    sessionId: "no-turn-noncanonical",
+    sessionKey: "agent:example:main",
+    prompt: undefined,
+    messages: noncanonicalPromptless as never,
+  });
+  expect(noncanonicalOut.messages).toHaveLength(noncanonicalPromptless.length + 1);
+  expect(isWorkspaceEnvMessage(noncanonicalOut.messages.at(-1)!)).toBe(true);
+});
+
+it("resets workspaceEnv baseline when compactionSummary is replaced (1->1)", async () => {
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, "REAL_KEY=1\n");
+  const hooks = new Map<string, (...args: any[]) => unknown>();
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
+          registerIfAbsent: async () => true,
+        }),
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: { workspaceEnv: { enabled: true, envFiles: [envPath] } },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: (id: string, fn: (...args: any[]) => unknown) => hooks.set(id, fn),
+    lifecycle: { onDispose: () => {} },
+    agent: { events: { registerAgentEventSubscription: () => {} } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+
+  const summaryA = {
+    role: "compactionSummary",
+    summary: "Summary A",
+    tokensBefore: 5000,
+    timestamp: 1,
+  };
+  const summaryB = {
+    role: "compactionSummary",
+    summary: "Summary B",
+    tokensBefore: 6000,
+    timestamp: 2,
+  };
+  const session = { sessionId: "ws-summary-replace", sessionKey: "agent:example:main" };
+
+  // Turn A emits wsA after summaryA.
+  hooks.get("before_model_resolve")!({}, { ...session, runId: "run-A", trigger: "user" });
+  const tA = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryA] as never,
+  });
+  const wsA = tA.messages.find((m) => isWorkspaceEnvMessage(m))!;
+  expect(wsA).toBeDefined();
+
+  // Turn B starts with [summaryA, wsA, uA, aA] and injects wsB (baseline=1, summary=A).
+  hooks.get("before_model_resolve")!({}, { ...session, runId: "run-B", trigger: "user" });
+  const historyB = [
+    summaryA,
+    wsA,
+    { role: "user", content: "HTTP 401", timestamp: 3 },
+    { role: "assistant", content: "done A", timestamp: 4 },
+  ];
+  const tB = await engine.assemble({ ...session, prompt: "HTTP 401", messages: historyB as never });
+  const wsB = tB.messages.filter((m) => isWorkspaceEnvMessage(m))[1]!;
+  expect(wsB).toBeDefined();
+  expect(wsB).not.toBe(wsA);
+  const rawWsB = (wsB as unknown as { content: [{ type: "text"; text: string }] }).content[0].text;
+  const clonedWsB = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawWsB}` }],
+    timestamp: 5,
+  };
+
+  // Replacing summaryA with summaryB (1->1) while retaining cloned wsB must NOT duplicate.
+  const retained = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryB, clonedWsB] as never,
+  });
+  expect(retained.messages).toEqual([summaryB, clonedWsB]);
+
+  // Replacing summaryA with summaryB (1->1) while omitting wsB MUST replay exact wsB.
+  const omitted = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryB] as never,
+  });
+  expect(omitted.messages).toEqual([summaryB, wsB]);
+  expect(omitted.messages[1]).toBe(wsB);
 });

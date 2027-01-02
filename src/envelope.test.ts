@@ -144,16 +144,29 @@ it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a base
   };
   expect(hasEnvelopeCopy([twoMerged], env2, withPrior)).toBe(true);
 
-  // A new compactionSummary resets the baseline so post-compaction clones still match.
-  const summary = {
+  // A new compactionSummary resets the baseline whether count grows (0->1) or replaces (1->1).
+  const summaryA = {
     role: "compactionSummary",
-    summary: "Compacted",
+    summary: "Compacted A",
     tokensBefore: 5000,
     timestamp: 102,
   } as unknown as AgentMessage;
-  expect(hasEnvelopeCopy([summary, mergedClone], env2, withPrior)).toBe(true);
+  const summaryB = {
+    role: "compactionSummary",
+    summary: "Compacted B",
+    tokensBefore: 6000,
+    timestamp: 103,
+  } as unknown as AgentMessage;
+  expect(hasEnvelopeCopy([summaryA, mergedClone], env2, withPrior)).toBe(true);
+  const withSummaryAPrior = captureEnvelopeBaseline([summaryA, env1], env2);
+  expect(withSummaryAPrior.priorCount).toBe(1);
+  // Same summary retains baseline so cloned prior envelope does not suppress replay.
+  expect(hasEnvelopeCopy([summaryA, structuredClone(env1)], env2, withSummaryAPrior)).toBe(false);
+  // Replacing summaryA with summaryB (still 1 summary) resets baseline for retained clone & omitted envelope.
+  expect(hasEnvelopeCopy([summaryB, mergedClone], env2, withSummaryAPrior)).toBe(true);
+  expect(hasEnvelopeCopy([summaryB], env2, withSummaryAPrior)).toBe(false);
 
-  // Cloned workspaceEnv helper ignores tool results and quoted prose.
+  // Cloned workspaceEnv helper requires canonical header line and ignores tool results and quoted prose.
   const ws = markWorkspaceEnv(
     buildEnvelope([`${WORKSPACE_ENV_HEADER}\nenv(/a/.env): KEY_A`], 1000, false, 1)!.message,
   );
@@ -166,12 +179,22 @@ it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a base
     ],
     timestamp: 2,
   };
+  const wsExtraHeaderText = wsText.replace(
+    WORKSPACE_ENV_HEADER,
+    `${WORKSPACE_ENV_HEADER} extra-same-line`,
+  );
   const wsTool = {
     role: "toolResult",
     toolCallId: "t1",
     content: [{ type: "text", text: wsText }],
   } as AgentMessage;
   expect(isClonedWorkspaceEnvMessage(wsMerged, WORKSPACE_ENV_HEADER)).toBe(true);
+  expect(
+    isClonedWorkspaceEnvMessage(
+      { role: "user", content: [{ type: "text", text: wsExtraHeaderText }], timestamp: 4 },
+      WORKSPACE_ENV_HEADER,
+    ),
+  ).toBe(false);
   expect(isClonedWorkspaceEnvMessage(wsTool, WORKSPACE_ENV_HEADER)).toBe(false);
   expect(
     isClonedWorkspaceEnvMessage(

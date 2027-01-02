@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 
 const OPEN = '<openclaw_turn_context version="1">';
@@ -68,7 +69,7 @@ const LEADING_TIMESTAMP_RE = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*
 
 export interface EnvelopePresenceBaseline {
   priorCount: number;
-  compactionCount: number;
+  summaryFingerprint?: string;
 }
 
 function stripLeadingTimestamp(text: string): string {
@@ -87,12 +88,24 @@ function userTextParts(msg: AgentMessage): string[] {
     .map((b) => b.text);
 }
 
-function countCompactions(messages: readonly AgentMessage[]): number {
-  let count = 0;
-  for (const msg of messages) {
-    if (msg.role === "compactionSummary") count++;
-  }
-  return count;
+function summaryBoundaryFingerprint(messages: readonly AgentMessage[]): string | undefined {
+  const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
+  if (summaryIndex < 0) return undefined;
+  const record = messages[summaryIndex] as {
+    id?: unknown;
+    firstKeptEntryId?: unknown;
+    timestamp?: unknown;
+    tokensBefore?: unknown;
+    summary?: unknown;
+  };
+  const raw = JSON.stringify([
+    typeof record.id === "string" ? record.id : null,
+    typeof record.firstKeptEntryId === "string" ? record.firstKeptEntryId : null,
+    typeof record.timestamp === "number" ? record.timestamp : null,
+    typeof record.tokensBefore === "number" ? record.tokensBefore : null,
+    typeof record.summary === "string" ? record.summary : null,
+  ]);
+  return createHash("sha256").update(raw).digest("hex");
 }
 
 function countMatchingEnvelopeParts(messages: readonly AgentMessage[], expected: string): number {
@@ -118,7 +131,7 @@ export function captureEnvelopeBaseline(
 ): EnvelopePresenceBaseline {
   return {
     priorCount: countMatchingEnvelopeParts(messages, userText(target)),
-    compactionCount: countCompactions(messages),
+    summaryFingerprint: summaryBoundaryFingerprint(messages),
   };
 }
 
@@ -133,8 +146,8 @@ export function hasEnvelopeCopy(
   baseline: EnvelopePresenceBaseline,
 ): boolean {
   if (messages.includes(target)) return true;
-  const currentCompactions = countCompactions(messages);
-  const priorCount = currentCompactions > baseline.compactionCount ? 0 : baseline.priorCount;
+  const currentSummary = summaryBoundaryFingerprint(messages);
+  const priorCount = currentSummary !== baseline.summaryFingerprint ? 0 : baseline.priorCount;
   return countMatchingEnvelopeParts(messages, userText(target)) > priorCount;
 }
 
@@ -147,7 +160,7 @@ export function isClonedWorkspaceEnvMessage(msg: AgentMessage, header: string): 
   if (!header) return false;
   return userTextParts(msg).some((part) => {
     const text = stripLeadingTimestamp(part);
-    return text.startsWith(PREFIX + header) && text.endsWith(SUFFIX);
+    return text.startsWith(PREFIX + header + "\n") && text.endsWith(SUFFIX);
   });
 }
 
