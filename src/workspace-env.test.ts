@@ -213,7 +213,7 @@ it("stays silent when disabled, for another agent, or on a cold casual chat", as
     await prepareWorkspaceEnv({
       config: cfg({ envFiles: [ENV], agents: ["main"] }),
       agentId: "example",
-      prompt: "401",
+      prompt: "HTTP 401",
       messages: [],
       io,
     }),
@@ -820,7 +820,7 @@ it("keeps the block off for the wrong agent, a disabled engine, and missing file
   const skipped = await other.assemble({
     sessionId: "agent-filter",
     sessionKey: "agent:example:main",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(body(skipped.messages)).not.toContain("[workspace_env]");
@@ -829,7 +829,7 @@ it("keeps the block off for the wrong agent, a disabled engine, and missing file
   const off = await stopped.assemble({
     sessionId: "engine-off",
     sessionKey: "agent:example:main",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(body(off.messages)).not.toContain("[workspace_env]");
@@ -845,7 +845,7 @@ it("keeps the block off for the wrong agent, a disabled engine, and missing file
     missing.assemble({
       sessionId: "missing",
       sessionKey: "agent:example:main",
-      prompt: "401",
+      prompt: "HTTP 401",
       messages: [],
     }),
   ).resolves.toEqual(expect.objectContaining({ messages: [] }));
@@ -985,7 +985,7 @@ it("skips only workspaceEnv when its budget expires and still returns contributo
   const result = await engine.assemble({
     sessionId: "budget",
     sessionKey: "agent:example:main",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(Date.now() - started).toBeLessThan(4000);
@@ -1306,14 +1306,14 @@ it("rejects symlink and hardlink aliases of a credential file", async () => {
   linkSync(cred, hard);
   const viaLink = await prepareWorkspaceEnv({
     config: cfg({ envFiles: [link], credentialPaths: [cred] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(viaLink ?? "").not.toContain("ONLY_IN_SECRET");
   resetWorkspaceEnvCache();
   const viaHard = await prepareWorkspaceEnv({
     config: cfg({ envFiles: [hard], credentialPaths: [cred] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(viaHard ?? "").not.toContain("ONLY_IN_SECRET");
@@ -1346,11 +1346,106 @@ it("aborts workspace I/O when the session lifecycle ends and keeps contributors"
   const result = await engine.assemble({
     sessionId: "abort-life",
     sessionKey: "agent:example:main",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(Date.now() - started).toBeLessThan(4000);
   const rendered = body(result.messages);
   expect(rendered).toContain("KEEP-CONTRIBUTOR");
   expect(rendered).not.toContain("[workspace_env]");
+});
+
+it("does not let a retained prior-turn workspaceEnv suppress current-turn tool-loop injection or failover replay", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(1_750_000_000_000);
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, "REAL_KEY=1\n");
+  const hooks = new Map<string, (...args: any[]) => unknown>();
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
+          registerIfAbsent: async () => true,
+        }),
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: { workspaceEnv: { enabled: true, envFiles: [envPath] } },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: (id: string, fn: (...args: any[]) => unknown) => hooks.set(id, fn),
+    lifecycle: { onDispose: () => {} },
+    agent: { events: { registerAgentEventSubscription: () => {} } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+
+  const session = { sessionId: "prior-ws", sessionKey: "agent:example:main" };
+  // Turn A injects wsA.
+  hooks.get("before_model_resolve")!({}, { ...session, runId: "run-A", trigger: "user" });
+  const turnA = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [],
+  });
+  const wsA = turnA.messages.find((m) => isWorkspaceEnvMessage(m))!;
+  expect(wsA).toBeDefined();
+  const historyAfterA = [
+    ...turnA.messages,
+    { role: "user", content: "HTTP 401" },
+    { role: "assistant", content: "resolved A" },
+  ];
+
+  // Turn B starts with casual prompt (no injection), retaining wsA in history.
+  vi.advanceTimersByTime(10_000);
+  hooks.get("before_model_resolve")!({}, { ...session, runId: "run-B", trigger: "user" });
+  const turnB1 = await engine.assemble({
+    ...session,
+    prompt: "check service B",
+    messages: historyAfterA as never,
+  });
+  expect(turnB1.messages.filter((m) => isWorkspaceEnvMessage(m))).toEqual([wsA]);
+
+  // Turn B hits HTTP 401 during promptless tool loop: wsA must NOT suppress Turn B injection.
+  const turnB2Input = [
+    ...historyAfterA,
+    { role: "user", content: "check service B" },
+    { role: "assistant", content: [{ type: "toolCall", id: "tb1" }] },
+    { role: "toolResult", toolCallId: "tb1", content: "HTTP 401 Unauthorized" },
+  ];
+  const turnB2 = await engine.assemble({
+    ...session,
+    prompt: undefined,
+    messages: turnB2Input as never,
+  });
+  const wsInB2 = turnB2.messages.filter((m) => isWorkspaceEnvMessage(m));
+  expect(wsInB2).toHaveLength(2);
+  expect(wsInB2[0]).toBe(wsA);
+  const wsB = wsInB2[1]!;
+  expect(wsB).not.toBe(wsA);
+
+  // Subsequent tool loop in Turn B keeps wsB in place without duplicating or overwriting.
+  const turnB3 = await engine.assemble({
+    ...session,
+    prompt: undefined,
+    messages: [
+      ...turnB2.messages,
+      { role: "assistant", content: [{ type: "toolCall", id: "tb2" }] },
+      { role: "toolResult", toolCallId: "tb2", content: "HTTP 403 Forbidden" },
+    ] as never,
+  });
+  expect(turnB3.messages.filter((m) => isWorkspaceEnvMessage(m))).toEqual([wsA, wsB]);
+
+  // Failover retry of Turn B retains wsA in messages while omitting wsB: must replay exact wsB.
+  const turnBRetry = await engine.assemble({
+    ...session,
+    prompt: "check service B",
+    messages: historyAfterA as never,
+  });
+  expect(turnBRetry.messages.filter((m) => isWorkspaceEnvMessage(m))).toEqual([wsA, wsB]);
+  vi.useRealTimers();
 });

@@ -934,13 +934,49 @@ it("preserves prior-turn envelopes append-only across turns and strips only befo
     tokensBefore: 10000,
     timestamp: 4,
   } as never;
+  const turn3Raw = [u0, env1, summary] as never;
   const turn3 = await engine.assemble({
     ...params,
     prompt: "third",
-    messages: [u0, env1, summary] as never,
+    messages: turn3Raw,
   });
   expect(turn3.messages[0]).toBe(u0);
   expect(turn3.messages[1]).toBe(summary);
   expect(turn3.messages).toHaveLength(3);
-  expect(JSON.stringify(turn3.messages[2])).toContain("MEMORY-3");
+  const env3 = turn3.messages[2];
+  expect(JSON.stringify(env3)).toContain("MEMORY-3");
+
+  // Memoized retry of Turn 3 with the same raw history must still strip env1 and reuse env3.
+  const turn3Retry = await engine.assemble({
+    ...params,
+    prompt: "third",
+    messages: turn3Raw,
+  });
+  expect(turn3Retry.messages).toEqual([u0, summary, env3]);
+  expect(turn3Retry.messages[2]).toBe(env3);
+});
+
+it("does not let a text-identical prior-turn envelope suppress current-turn memo replay", async () => {
+  const { engine, add, capture, hook } = setup();
+  add("hindsight-memory", async () => ({ ephemeralContext: "IDENTICAL-MEMORY" }));
+
+  // Turn 1 builds env1.
+  capture("r1");
+  const u0 = { role: "user", content: "first", timestamp: 1 } as never;
+  const turn1 = await engine.assemble({ ...params, prompt: "first", messages: [u0] });
+  const env1 = turn1.messages[1];
+  hook("agent_end", { success: true }, { ...identity, runId: "r1" });
+
+  // Turn 2 builds env2 with identical text while env1 sits at the tail of raw history.
+  capture("r2");
+  const turn2Raw = [u0, env1] as never;
+  const turn2 = await engine.assemble({ ...params, prompt: "second", messages: turn2Raw });
+  expect(turn2.messages).toHaveLength(3);
+  const env2 = turn2.messages[2];
+  expect(env2).not.toBe(env1);
+
+  // Memoized retry with the same raw history (retaining env1 at tail, omitting env2) must replay env2.
+  const turn2Retry = await engine.assemble({ ...params, prompt: "second", messages: turn2Raw });
+  expect(turn2Retry.messages).toEqual([u0, env1, env2]);
+  expect(turn2Retry.messages[2]).toBe(env2);
 });

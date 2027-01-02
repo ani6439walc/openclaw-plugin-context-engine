@@ -46,6 +46,15 @@ function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined
   return run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1];
 }
 
+function hasWorkspaceEnvInCurrentTurn(messages: readonly Message[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isWorkspaceEnvMessage(msg)) return true;
+    if (msg.role === "assistant" && !isMidTurn(msg)) return false;
+  }
+  return false;
+}
+
 type Status = TurnContextAttemptRecord["status"];
 type Prepared = { atomic?: boolean; status: Status; text?: string; durationMs: number };
 type Host = Pick<OpenClawPluginApi, "agent" | "logger" | "runtime">;
@@ -266,7 +275,7 @@ export class UnifiedContextEngine implements ContextEngine {
       ? params.messages.slice(0, placed).filter((m) => !isNotesMessage(m))
       : [];
     const index = inPlace
-      ? (replaying ? before : stripEnvelopesBeforeCompaction(before)).length
+      ? stripEnvelopesBeforeCompaction(before).length
       : turn && turnStart(result.messages, turn);
     if (!note || index === undefined || this.lifecycle.disposed) return result;
     return {
@@ -341,14 +350,9 @@ export class UnifiedContextEngine implements ContextEngine {
         return { messages, estimatedTokens: estimateTokens(messages) };
       }
       // Preserve prior-turn envelopes append-only across turns so provider prefix caches stay intact.
-      // Only strip synthetic envelopes that precede a compactionSummary boundary.
-      const replay = Boolean(memo) || params.prompt === undefined;
+      // Always apply compaction-boundary cleanup identically on initial assembly and memoized retries.
       const messages = appendCompactionSummaryRecallHint(
-        projectCompactedMessages(
-          replay ? params.messages : stripEnvelopesBeforeCompaction(params.messages),
-          state,
-          params,
-        ),
+        projectCompactedMessages(stripEnvelopesBeforeCompaction(params.messages), state, params),
         params,
       );
       base = { messages, estimatedTokens: estimateTokens(messages) };
@@ -356,13 +360,7 @@ export class UnifiedContextEngine implements ContextEngine {
       const headroom = available - reserve(available);
       if (memo) {
         const envelope = memo.envelopeMessage;
-        if (
-          !envelope ||
-          messages.includes(envelope) ||
-          (messages.length > 0 && hasSameText(messages.at(-1)!, envelope)) ||
-          isMidTurn(messages.at(-1))
-        )
-          return base;
+        if (!envelope || messages.includes(envelope) || isMidTurn(messages.at(-1))) return base;
         const cost = estimateTokens([envelope]);
         return headroom >= Math.max(cost, config.minHeadroomTokens)
           ? { messages: [...messages, envelope], estimatedTokens: base.estimatedTokens + cost }
@@ -513,10 +511,7 @@ export class UnifiedContextEngine implements ContextEngine {
       // same message object if workspaceEnv is still enabled and fits headroom.
       const priorInRun = turn?.workspaceEnvMessage;
       if (priorInRun) {
-        if (
-          produced.messages.includes(priorInRun) ||
-          produced.messages.some((message) => isWorkspaceEnvMessage(message))
-        ) {
+        if (produced.messages.includes(priorInRun)) {
           return produced;
         }
         if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return produced;
@@ -532,7 +527,7 @@ export class UnifiedContextEngine implements ContextEngine {
             }
           : produced;
       }
-      if (promptMissing && produced.messages.some((message) => isWorkspaceEnvMessage(message))) {
+      if (!turn && promptMissing && hasWorkspaceEnvInCurrentTurn(produced.messages)) {
         return produced;
       }
       if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return produced;
