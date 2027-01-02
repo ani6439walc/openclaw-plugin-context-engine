@@ -979,4 +979,168 @@ it("does not let a text-identical prior-turn envelope suppress current-turn memo
   const turn2Retry = await engine.assemble({ ...params, prompt: "second", messages: turn2Raw });
   expect(turn2Retry.messages).toEqual([u0, env1, env2]);
   expect(turn2Retry.messages[2]).toBe(env2);
+
+  // If OpenClaw clones env1 with a timestamp prefix and still omits env2, env2 is still replayed.
+  const rawEnv1 = (env1 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const clonedEnv1 = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv1}` }],
+    timestamp: 10,
+  };
+  const turn2RetryClonedPrior = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [u0, clonedEnv1] as never,
+  });
+  expect(turn2RetryClonedPrior.messages).toEqual([u0, clonedEnv1, env2]);
+  expect(turn2RetryClonedPrior.messages[2]).toBe(env2);
+
+  // If OpenClaw clones/timestamps/merges env2 alongside env1, no duplicate copy is appended.
+  const mergedEnv2 = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv1}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main" },
+    ],
+    timestamp: 11,
+  };
+  const turn2AlreadyMerged = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [u0, env1, mergedEnv2] as never,
+  });
+  expect(turn2AlreadyMerged.messages).toEqual([u0, env1, mergedEnv2]);
+});
+
+it("does not duplicate a memoized contributor envelope after host clone, timestamp prefix, and multi-part merge", async () => {
+  const { engine, add, capture } = setup();
+  add("hindsight-memory", async () => ({ ephemeralContext: "TURN-MEMO" }));
+
+  capture("r1");
+  const u0 = { role: "user", content: "hello", timestamp: 1 } as never;
+  const first = await engine.assemble({ ...params, prompt: "ask", messages: [u0] });
+  expect(first.messages).toHaveLength(2);
+  const env = first.messages[1] as unknown as { content: [{ type: "text"; text: string }] };
+  const mergedClone = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${env.content[0].text}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main | session=agent:example:main" },
+    ],
+    timestamp: 2,
+  };
+  const runtimeCtx = { role: "user", content: "OpenClaw runtime context:", timestamp: 3 };
+  const retryInput = [u0, mergedClone, runtimeCtx];
+  const retry = await engine.assemble({ ...params, prompt: "ask", messages: retryInput as never });
+  expect(retry.messages).toHaveLength(retryInput.length);
+  for (let i = 0; i < retryInput.length; i++) {
+    expect(retry.messages[i]).toBe(retryInput[i]);
+  }
+});
+
+it("resets contributor memo baseline when compactionSummary is replaced (1->1)", async () => {
+  const { engine, add, capture, hook } = setup();
+  add("hindsight-memory", async () => ({ ephemeralContext: "SAME-MEMO" }));
+
+  const summaryA = {
+    role: "compactionSummary",
+    summary: "Summary A",
+    tokensBefore: 5000,
+    timestamp: 1,
+  };
+  const summaryB = {
+    role: "compactionSummary",
+    summary: "Summary B",
+    tokensBefore: 6000,
+    timestamp: 2,
+  };
+
+  // Turn 1 emits env1 after summaryA.
+  capture("r1");
+  const t1 = await engine.assemble({ ...params, prompt: "first", messages: [summaryA] as never });
+  const env1 = t1.messages[1]!;
+  hook("agent_end", { success: true }, { ...identity, runId: "r1" });
+
+  // Turn 2 emits env2 with identical text while env1 sits after summaryA (baseline=1, summary=A).
+  capture("r2");
+  const t2 = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryA, env1] as never,
+  });
+  const env2 = t2.messages[2]!;
+  const rawEnv2 = (env2 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const clonedEnv2 = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv2}` }],
+    timestamp: 3,
+  };
+
+  // Replacing summaryA with summaryB (1->1) while retaining both env1 and cloned env2 (2 > 1)
+  // MUST NOT duplicate.
+  const replacedBothRetained = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, env1, clonedEnv2] as never,
+  });
+  expect(replacedBothRetained.messages).toEqual([summaryB, env1, clonedEnv2]);
+
+  // Replacing summaryA with summaryB (1->1) with exact env2 object ref MUST NOT duplicate.
+  const replacedExactRef = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, env2] as never,
+  });
+  expect(replacedExactRef.messages).toEqual([summaryB, env2]);
+
+  // Replacing summaryA with summaryB (1->1) while omitting env2 MUST replay env2.
+  const replacedOmitted = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB] as never,
+  });
+  expect(replacedOmitted.messages).toEqual([summaryB, env2]);
+  expect(replacedOmitted.messages[1]).toBe(env2);
+
+  // Replacing summaryA with summaryB (1->1) while the exact prior env1 survives (env2 omitted)
+  // MUST still replay env2.
+  const replacedSurvivingPrior = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, env1] as never,
+  });
+  expect(replacedSurvivingPrior.messages).toEqual([summaryB, env1, env2]);
+  expect(replacedSurvivingPrior.messages[2]).toBe(env2);
+
+  // Replacing summaryA with summaryB (1->1) while structuredClone(env1) survives (env2 omitted)
+  // MUST still replay env2 rather than suppressing replay on an unproven text match.
+  const clonedPrior = structuredClone(env1);
+  const replacedClonedPrior = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, clonedPrior] as never,
+  });
+  expect(replacedClonedPrior.messages).toEqual([summaryB, clonedPrior, env2]);
+  expect(replacedClonedPrior.messages[2]).toBe(env2);
+
+  // Same raw summaryA with recall hint toggled on retry (availableTools adds sessions_history)
+  // and only a cloned prior env1 must still replay env2 (3 messages, not 2).
+  const rawEnv1 = (env1 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const clonedEnv1 = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv1}` }],
+    timestamp: 4,
+  };
+  const hintToggledRetry = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryA, clonedEnv1] as never,
+    availableTools: new Set(["sessions_history"]),
+  });
+  expect(hintToggledRetry.messages).toHaveLength(3);
+  expect(hintToggledRetry.messages[1]).toBe(clonedEnv1);
+  expect(hintToggledRetry.messages[2]).toBe(env2);
 });

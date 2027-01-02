@@ -25,7 +25,7 @@ Build the extension with `pnpm install` and `pnpm run build`. Add its directory 
 }
 ```
 
-The conversation-access grant enables the passive run capture and successful-attempt cleanup hooks. Each contributor needs a version that implements the v1 registry. Either contributor can be used independently. In `auto` mode their existing prompt hooks can handle turns that the engine did not attempt. An installation with no participating contributors passes history through after stripping old envelopes.
+The conversation-access grant enables the passive run capture and successful-attempt cleanup hooks. Each contributor needs a version that implements the v1 registry. Either contributor can be used independently. In `auto` mode their existing prompt hooks can handle turns that the engine did not attempt. An installation with no participating contributors passes history through while stripping synthetic envelopes only before a `compactionSummary` boundary.
 
 Validate the merged config with `openclaw config validate`. Inspect the selected implementation with `openclaw plugins info context-engine --runtime --json`. To roll back, select the `legacy` slot and restore the contributors’ previous mode (the default is `hook`).
 
@@ -67,7 +67,7 @@ The appended user message can cause OpenClaw’s optional decision-based tool pr
 
 ## Workspace environment names
 
-`workspaceEnv` is off by default. When it is on, a short names-and-paths block is its own ephemeral `<openclaw_turn_context version="1">` message, marked with `Symbol.for("openclaw.contextEngine.workspaceEnv")` and stamped with the run's stable turn timestamp. It evaluates on a user-turn `assemble()`, and on a promptless `assemble()` during an in-flight tool loop only if this run has not already injected one. Within a run, injection is strictly append-only (at most once per run): the engine never overwrites an existing `workspaceEnv` message in place and never deletes a previously sent copy mid-run. Across normal turns, prior synthetic envelopes stay in place so provider prefix caches are not rewritten; turning `workspaceEnv` off prevents new injections without rewriting prior history. Sessions matching `*:pr-review:*` or `*:kata-duty:*` are excluded by default. A turn that does not match a current-turn trigger adds nothing.
+`workspaceEnv` is off by default. When it is on, a short names-and-paths block is its own ephemeral `<openclaw_turn_context version="1">` message, marked with `Symbol.for("openclaw.contextEngine.workspaceEnv")` and stamped with the run's stable turn timestamp. It evaluates on a user-turn `assemble()`, and on a promptless `assemble()` during an in-flight tool loop only if this run has not already injected one. Within a run, injection is strictly append-only (at most once per run): the engine never overwrites an existing `workspaceEnv` message in place, never deletes a previously sent copy mid-run, and recognizes host-cloned, timestamp-prefixed, or multi-part merged copies in the same run (as does contributor memo dedup) while preferring replay over suppression whenever a text match cannot be distinguished from an identical prior-turn envelope (including across a replaced compaction summary). Across normal turns, prior synthetic envelopes stay in place so provider prefix caches are not rewritten; turning `workspaceEnv` off prevents new injections without rewriting prior history. Sessions matching `*:pr-review:*` or `*:kata-duty:*` are excluded by default. A turn that does not match a current-turn trigger adds nothing.
 
 ```json
 {

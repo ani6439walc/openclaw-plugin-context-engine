@@ -64,6 +64,83 @@ export function markNotes(msg: AgentMessage): AgentMessage {
 export function isNotesMessage(msg: AgentMessage) {
   return NOTES in msg && msg[NOTES] === true;
 }
+const LEADING_TIMESTAMP_RE = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*\] */;
+
+export interface EnvelopePresenceBaseline {
+  priorCount: number;
+}
+
+function stripLeadingTimestamp(text: string): string {
+  return text.replace(LEADING_TIMESTAMP_RE, "");
+}
+
+function userTextParts(msg: AgentMessage): string[] {
+  if (msg.role !== "user") return [];
+  if (typeof msg.content === "string") return [msg.content];
+  if (!Array.isArray(msg.content)) return [];
+  return msg.content
+    .filter(
+      (b): b is { type: "text"; text: string } =>
+        Boolean(b) && typeof b === "object" && b.type === "text" && typeof b.text === "string",
+    )
+    .map((b) => b.text);
+}
+
+function countMatchingEnvelopeParts(messages: readonly AgentMessage[], expected: string): number {
+  if (!expected || !hasEnvelope(expected)) return 0;
+  const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
+  let count = 0;
+  for (let i = summaryIndex + 1; i < messages.length; i++) {
+    for (const part of userTextParts(messages[i]!)) {
+      if (stripLeadingTimestamp(part) === expected) count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Records how many post-compaction text parts already carry `target`'s envelope text
+ * before `target` is appended. Because host-cloned envelopes lose object identity, only
+ * a matching count strictly greater than `priorCount` proves a current-turn copy is
+ * present; an unproven text match never suppresses replay (including across a replaced
+ * compaction boundary where a surviving prior envelope may be cloned).
+ */
+export function captureEnvelopeBaseline(
+  messages: readonly AgentMessage[],
+  target: AgentMessage,
+): EnvelopePresenceBaseline {
+  return {
+    priorCount: countMatchingEnvelopeParts(messages, userText(target)),
+  };
+}
+
+/**
+ * True when `target` is already present in `messages`, either by exact object identity
+ * or by having more post-compaction matching text parts (tolerating OpenClaw's leading
+ * timestamp prefix and multi-part user merging) than existed before emitting `target`.
+ */
+export function hasEnvelopeCopy(
+  messages: readonly AgentMessage[],
+  target: AgentMessage,
+  baseline: EnvelopePresenceBaseline,
+): boolean {
+  if (messages.includes(target)) return true;
+  return countMatchingEnvelopeParts(messages, userText(target)) > baseline.priorCount;
+}
+
+/**
+ * Recognizes a host-cloned/timestamp-prefixed/merged `workspaceEnv` envelope without
+ * relying on the non-enumerable symbol marker (used only for same-turn dedup, never
+ * for stripping history).
+ */
+export function isClonedWorkspaceEnvMessage(msg: AgentMessage, header: string): boolean {
+  if (!header) return false;
+  return userTextParts(msg).some((part) => {
+    const text = stripLeadingTimestamp(part);
+    return text.startsWith(PREFIX + header + "\n") && text.endsWith(SUFFIX);
+  });
+}
+
 export function hasSameText(msg: AgentMessage, other: AgentMessage) {
   return userText(msg) === userText(other);
 }

@@ -12,7 +12,10 @@ import { raceAbort } from "./abort.js";
 import type { EngineConfig } from "./config.js";
 import {
   buildEnvelope,
+  captureEnvelopeBaseline,
   estimateTokens,
+  hasEnvelopeCopy,
+  isClonedWorkspaceEnvMessage,
   isInternalTurn,
   stripEnvelopesBeforeCompaction,
   isNotesMessage,
@@ -24,7 +27,7 @@ import {
   ENVELOPE_OVERHEAD,
 } from "./envelope.js";
 import { modelGuidance } from "./model-guidance.js";
-import { prepareWorkspaceEnv } from "./workspace-env.js";
+import { prepareWorkspaceEnv, WORKSPACE_ENV_HEADER } from "./workspace-env.js";
 import {
   hashTurnPrompt,
   type TurnContextAttemptRecord,
@@ -49,7 +52,8 @@ function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined
 function hasWorkspaceEnvInCurrentTurn(messages: readonly Message[]): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (isWorkspaceEnvMessage(msg)) return true;
+    if (isWorkspaceEnvMessage(msg) || isClonedWorkspaceEnvMessage(msg, WORKSPACE_ENV_HEADER))
+      return true;
     if (msg.role === "assistant" && !isMidTurn(msg)) return false;
   }
   return false;
@@ -364,14 +368,20 @@ export class UnifiedContextEngine implements ContextEngine {
       const headroom = available - reserve(available);
       if (memo) {
         const envelope = memo.envelopeMessage;
-        if (!envelope || messages.includes(envelope) || isMidTurn(messages.at(-1))) return base;
+        const alreadyPresent =
+          envelope !== null &&
+          (memo.envelopeBaseline
+            ? hasEnvelopeCopy(messages, envelope, memo.envelopeBaseline)
+            : messages.includes(envelope));
+        if (!envelope || alreadyPresent || isMidTurn(messages.at(-1))) return base;
         const cost = estimateTokens([envelope]);
         return headroom >= Math.max(cost, config.minHeadroomTokens)
           ? { messages: [...messages, envelope], estimatedTokens: base.estimatedTokens + cost }
           : base;
       }
       const remember = (message: Params["messages"][number] | null) => {
-        lifecycle.remember(memoKey, sessionId, run?.runId, message);
+        const baseline = message ? captureEnvelopeBaseline(messages, message) : undefined;
+        lifecycle.remember(memoKey, sessionId, run?.runId, message, baseline);
       };
       if (run?.trigger !== "memory" && (!prompt.trim() || isInternalTurn(prompt))) return base;
       const assemblyId = lifecycle.nextAssemblyId();
@@ -515,7 +525,10 @@ export class UnifiedContextEngine implements ContextEngine {
       // same message object if workspaceEnv is still enabled and fits headroom.
       const priorInRun = turn?.workspaceEnvMessage;
       if (priorInRun) {
-        if (produced.messages.includes(priorInRun)) {
+        const alreadyPresent = turn?.workspaceEnvBaseline
+          ? hasEnvelopeCopy(produced.messages, priorInRun, turn.workspaceEnvBaseline)
+          : produced.messages.includes(priorInRun);
+        if (alreadyPresent) {
           return produced;
         }
         if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return produced;
@@ -578,7 +591,10 @@ export class UnifiedContextEngine implements ContextEngine {
       );
       if (!envelope) return produced;
       markWorkspaceEnv(envelope.message);
-      if (turn) turn.workspaceEnvMessage = envelope.message;
+      if (turn) {
+        turn.workspaceEnvMessage = envelope.message;
+        turn.workspaceEnvBaseline = captureEnvelopeBaseline(produced.messages, envelope.message);
+      }
       return {
         messages: [...produced.messages, envelope.message],
         estimatedTokens: produced.estimatedTokens + estimateTokens([envelope.message]),

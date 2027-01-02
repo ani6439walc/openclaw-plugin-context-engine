@@ -1,5 +1,5 @@
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { isOwnEnvelope } from "./envelope.js";
+import { isOwnEnvelope, type EnvelopePresenceBaseline } from "./envelope.js";
 import type { TurnContextRunMetadata } from "./registry.js";
 
 type Identity = Pick<TurnContextRunMetadata, "sessionId" | "sessionKey">;
@@ -86,6 +86,7 @@ interface EnvelopeMemo {
   sessionId: string;
   runId?: string;
   envelopeMessage: AgentMessage | null;
+  envelopeBaseline?: EnvelopePresenceBaseline;
   createdAtMs: number;
   lastAccessedAtMs: number;
 }
@@ -102,6 +103,8 @@ interface Turn {
   settled?: boolean;
   /** Workspace-env message already injected in this run (max 1 per run, append-only). */
   workspaceEnvMessage?: AgentMessage;
+  /** Matching post-compaction envelope part count present before `workspaceEnvMessage` was emitted. */
+  workspaceEnvBaseline?: EnvelopePresenceBaseline;
 }
 interface TurnInput {
   sessionId: string;
@@ -205,6 +208,7 @@ export class TurnLifecycle {
     sessionId: string,
     runId: string | undefined,
     envelopeMessage: AgentMessage | null,
+    envelopeBaseline?: EnvelopePresenceBaseline,
   ) {
     const now = Date.now();
     this.envelopes.delete(key);
@@ -212,6 +216,7 @@ export class TurnLifecycle {
       sessionId,
       runId,
       envelopeMessage,
+      envelopeBaseline,
       createdAtMs: now,
       lastAccessedAtMs: now,
     });
