@@ -52,3 +52,11 @@ pnpm run test:plugin-loader
 pnpm run test:compaction-loader
 pnpm pack --dry-run
 ```
+
+## Prompt cache invariants
+
+Shared cross-plugin rules aligned with OpenClaw `2026.12.27` `docs/plugins/hooks/prompt-and-session.md` and `docs/reference/prompt-caching.md`:
+
+- **Static system prompt only**: `before_prompt_build` (`systemPrompt`, `prependSystemContext`, `appendSystemContext`) and `assemble()` (`systemPromptAddition`) may hold only session-static rules. Per-turn dynamic context (memory recall, environment hints, live state, timestamps) must use `prependContext` / `appendContext` on `before_prompt_build`, or a separate trailing user-role message via a V1 contributor's `ephemeralContext` (keep the two contracts distinct).
+- **Append-only history**: Outside upstream rebuild boundaries (e.g., compaction, `/new`, `/reset`, and other triggers in `prompt-caching.md` — non-exhaustive), `messages` is strictly append-only; never overwrite in place (e.g., with a fresh `Date.now()`) or delete previously sent messages (e.g., `dropMarked()`).
+- **Prefix-stability tests**: New or modified context-injecting behavior must include unit tests asserting directly that the prior message prefix stays unchanged and that no non-compaction `historyRewrite` occurs.
