@@ -1690,4 +1690,32 @@ it("resets workspaceEnv baseline when compactionSummary is replaced (1->1)", asy
   });
   expect(omitted.messages).toEqual([summaryB, wsB]);
   expect(omitted.messages[1]).toBe(wsB);
+
+  // Replacing summaryA with summaryB (1->1) while the exact prior wsA survives (wsB omitted)
+  // MUST still replay exact wsB.
+  const survivingPrior = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryB, wsA] as never,
+  });
+  expect(survivingPrior.messages).toEqual([summaryB, wsA, wsB]);
+  expect(survivingPrior.messages[2]).toBe(wsB);
+
+  // Same raw summaryA with recall hint toggled on retry (availableTools adds sessions_history)
+  // and only a cloned prior wsA must still replay exact wsB.
+  const rawWsA = (wsA as unknown as { content: [{ type: "text"; text: string }] }).content[0].text;
+  const clonedWsA = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawWsA}` }],
+    timestamp: 6,
+  };
+  const hintToggled = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryA, clonedWsA] as never,
+    availableTools: new Set(["sessions_history"]),
+  });
+  expect(hintToggled.messages).toHaveLength(3);
+  expect(hintToggled.messages[1]).toBe(clonedWsA);
+  expect(hintToggled.messages[2]).toBe(wsB);
 });

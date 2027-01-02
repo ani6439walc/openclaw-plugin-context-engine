@@ -1094,4 +1094,33 @@ it("resets contributor memo baseline when compactionSummary is replaced (1->1)",
   });
   expect(replacedOmitted.messages).toEqual([summaryB, env2]);
   expect(replacedOmitted.messages[1]).toBe(env2);
+
+  // Replacing summaryA with summaryB (1->1) while the exact prior env1 survives (env2 omitted)
+  // MUST still replay env2.
+  const replacedSurvivingPrior = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, env1] as never,
+  });
+  expect(replacedSurvivingPrior.messages).toEqual([summaryB, env1, env2]);
+  expect(replacedSurvivingPrior.messages[2]).toBe(env2);
+
+  // Same raw summaryA with recall hint toggled on retry (availableTools adds sessions_history)
+  // and only a cloned prior env1 must still replay env2 (3 messages, not 2).
+  const rawEnv1 = (env1 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const clonedEnv1 = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv1}` }],
+    timestamp: 4,
+  };
+  const hintToggledRetry = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryA, clonedEnv1] as never,
+    availableTools: new Set(["sessions_history"]),
+  });
+  expect(hintToggledRetry.messages).toHaveLength(3);
+  expect(hintToggledRetry.messages[1]).toBe(clonedEnv1);
+  expect(hintToggledRetry.messages[2]).toBe(env2);
 });

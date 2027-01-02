@@ -69,6 +69,7 @@ const LEADING_TIMESTAMP_RE = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*
 
 export interface EnvelopePresenceBaseline {
   priorCount: number;
+  priorPartCounts: WeakMap<AgentMessage, number>;
   summaryFingerprint?: string;
 }
 
@@ -101,37 +102,53 @@ function summaryBoundaryFingerprint(messages: readonly AgentMessage[]): string |
   const raw = JSON.stringify([
     typeof record.id === "string" ? record.id : null,
     typeof record.firstKeptEntryId === "string" ? record.firstKeptEntryId : null,
-    typeof record.timestamp === "number" ? record.timestamp : null,
+    typeof record.timestamp === "number" || typeof record.timestamp === "string"
+      ? record.timestamp
+      : null,
     typeof record.tokensBefore === "number" ? record.tokensBefore : null,
     typeof record.summary === "string" ? record.summary : null,
   ]);
   return createHash("sha256").update(raw).digest("hex");
 }
 
-function countMatchingEnvelopeParts(messages: readonly AgentMessage[], expected: string): number {
-  if (!expected || !hasEnvelope(expected)) return 0;
-  const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
+function countMatchingPartsInMessage(msg: AgentMessage, expected: string): number {
   let count = 0;
-  for (let i = summaryIndex + 1; i < messages.length; i++) {
-    for (const part of userTextParts(messages[i]!)) {
-      if (stripLeadingTimestamp(part) === expected) count++;
-    }
+  for (const part of userTextParts(msg)) {
+    if (stripLeadingTimestamp(part) === expected) count++;
   }
   return count;
 }
 
 /**
- * Records how many post-compaction text parts already carry `target`'s envelope text
- * before `target` is appended, so identical prior-turn envelopes cannot suppress replay
+ * Records how many post-compaction text parts (and per-message counts) already carry
+ * `target`'s envelope text before `target` is appended, keyed to the raw host compaction
+ * boundary so identical prior-turn envelopes never suppress replay (even when surviving
+ * across a replaced compactionSummary or when a recall hint toggles on the same summary)
  * while cloned/timestamp-prefixed/merged same-turn copies still deduplicate.
  */
 export function captureEnvelopeBaseline(
   messages: readonly AgentMessage[],
   target: AgentMessage,
+  rawBoundaryMessages: readonly AgentMessage[] = messages,
 ): EnvelopePresenceBaseline {
+  const expected = userText(target);
+  const priorPartCounts = new WeakMap<AgentMessage, number>();
+  let priorCount = 0;
+  if (expected && hasEnvelope(expected)) {
+    const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
+    for (let i = summaryIndex + 1; i < messages.length; i++) {
+      const msg = messages[i]!;
+      const hits = countMatchingPartsInMessage(msg, expected);
+      if (hits > 0) {
+        priorPartCounts.set(msg, hits);
+        priorCount += hits;
+      }
+    }
+  }
   return {
-    priorCount: countMatchingEnvelopeParts(messages, userText(target)),
-    summaryFingerprint: summaryBoundaryFingerprint(messages),
+    priorCount,
+    priorPartCounts,
+    summaryFingerprint: summaryBoundaryFingerprint(rawBoundaryMessages),
   };
 }
 
@@ -144,11 +161,27 @@ export function hasEnvelopeCopy(
   messages: readonly AgentMessage[],
   target: AgentMessage,
   baseline: EnvelopePresenceBaseline,
+  rawBoundaryMessages: readonly AgentMessage[] = messages,
 ): boolean {
   if (messages.includes(target)) return true;
-  const currentSummary = summaryBoundaryFingerprint(messages);
-  const priorCount = currentSummary !== baseline.summaryFingerprint ? 0 : baseline.priorCount;
-  return countMatchingEnvelopeParts(messages, userText(target)) > priorCount;
+  const expected = userText(target);
+  if (!expected || !hasEnvelope(expected)) return false;
+  const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
+  let total = 0;
+  let survivingPrior = 0;
+  for (let i = summaryIndex + 1; i < messages.length; i++) {
+    const msg = messages[i]!;
+    const hits = countMatchingPartsInMessage(msg, expected);
+    if (hits > 0) {
+      total += hits;
+      const recorded = baseline.priorPartCounts.get(msg) ?? 0;
+      survivingPrior += Math.min(hits, recorded);
+    }
+  }
+  const currentSummary = summaryBoundaryFingerprint(rawBoundaryMessages);
+  const priorCount =
+    currentSummary !== baseline.summaryFingerprint ? survivingPrior : baseline.priorCount;
+  return total > priorCount;
 }
 
 /**

@@ -165,6 +165,38 @@ it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a base
   // Replacing summaryA with summaryB (still 1 summary) resets baseline for retained clone & omitted envelope.
   expect(hasEnvelopeCopy([summaryB, mergedClone], env2, withSummaryAPrior)).toBe(true);
   expect(hasEnvelopeCopy([summaryB], env2, withSummaryAPrior)).toBe(false);
+  // Surviving prior envelope object across summaryA -> summaryB must NOT suppress replay.
+  expect(hasEnvelopeCopy([summaryB, env1], env2, withSummaryAPrior)).toBe(false);
+  expect(hasEnvelopeCopy([summaryB, env1, mergedClone], env2, withSummaryAPrior)).toBe(true);
+
+  // Two summaries differing only by string timestamp are distinct boundaries.
+  const strTsA = {
+    role: "compactionSummary",
+    summary: "Same summary",
+    tokensBefore: 5000,
+    timestamp: "2027-01-03T00:00:00.000Z",
+  } as unknown as AgentMessage;
+  const strTsB = {
+    role: "compactionSummary",
+    summary: "Same summary",
+    tokensBefore: 5000,
+    timestamp: "2027-01-03T00:05:00.000Z",
+  } as unknown as AgentMessage;
+  const withStrTsA = captureEnvelopeBaseline([strTsA, env1], env2);
+  expect(hasEnvelopeCopy([strTsB, mergedClone], env2, withStrTsA)).toBe(true);
+  expect(hasEnvelopeCopy([strTsB, env1], env2, withStrTsA)).toBe(false);
+
+  // Raw boundary separation: recall-hint text change on the same raw summary keeps the baseline.
+  const projectedSummaryA = {
+    role: "compactionSummary",
+    summary: "Compacted A\n\n[Compacted history: ...]",
+    tokensBefore: 5000,
+    timestamp: 102,
+  } as unknown as AgentMessage;
+  const rawBase = captureEnvelopeBaseline([projectedSummaryA, env1], env2, [summaryA, env1]);
+  expect(hasEnvelopeCopy([summaryA, structuredClone(env1)], env2, rawBase, [summaryA, env1])).toBe(
+    false,
+  );
 
   // Cloned workspaceEnv helper requires canonical header line and ignores tool results and quoted prose.
   const ws = markWorkspaceEnv(
