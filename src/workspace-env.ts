@@ -107,6 +107,7 @@ export const MAX_ENV_FILE_BYTES = 64 * 1024;
 export const MAX_ENV_BYTES = MAX_ENV_FILE_BYTES;
 export const MAX_CACHE_ENTRIES = 64;
 export const MAX_SCAN_CHARS = 4096;
+export const WORKSPACE_ENV_HEADER = "[workspace_env] (names/paths only; never print values)";
 
 interface EnvName {
   name: string;
@@ -603,7 +604,7 @@ function formatBlock(
     }))
     .filter((file) => file.entries.length > 0);
   const shown = present.slice(0, MAX_ENV_FILES);
-  const lines: string[] = ["[workspace_env] (names/paths only; never print values)"];
+  const lines: string[] = [WORKSPACE_ENV_HEADER];
   shown.forEach((file, index) => {
     const names = file.entries.slice(0, MAX_NAMES).map((entry) => {
       return entry.label ? `${entry.name} (${entry.label})` : entry.name;

@@ -1,11 +1,15 @@
 import { expect, it } from "vitest";
 import {
   buildEnvelope,
+  captureEnvelopeBaseline,
+  hasEnvelopeCopy,
+  isClonedWorkspaceEnvMessage,
   markWorkspaceEnv,
   stripEnvelopes,
   stripEnvelopesBeforeCompaction,
   estimateTokens,
 } from "./envelope.js";
+import { WORKSPACE_ENV_HEADER } from "./workspace-env.js";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 
 function freeze(value: unknown): void {
@@ -96,4 +100,83 @@ it("stripEnvelopesBeforeCompaction preserves normal turns and strips only pre-co
 
   const withCompaction = [quoted, oldSynthetic, oldWs, summary, postSynthetic];
   expect(stripEnvelopesBeforeCompaction(withCompaction)).toEqual([quoted, summary, postSynthetic]);
+});
+
+it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a baseline", () => {
+  const env1 = buildEnvelope(["SAME"], 1000, false, 1)!.message;
+  const env2 = buildEnvelope(["SAME"], 1000, false, 2)!.message;
+  const rawText = (env2 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const mergedClone: AgentMessage = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawText}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main | session=agent:main:cron:test" },
+    ],
+    timestamp: 99,
+  };
+  const proseQuote: AgentMessage = {
+    role: "user",
+    content: `you said: ${rawText}`,
+    timestamp: 100,
+  };
+
+  // No prior identical copy: cloned/timestamped/merged copy matches; prose quote does not.
+  const emptyBaseline = captureEnvelopeBaseline([], env2);
+  expect(hasEnvelopeCopy([mergedClone], env2, emptyBaseline)).toBe(true);
+  expect(hasEnvelopeCopy([proseQuote], env2, emptyBaseline)).toBe(false);
+  expect(hasEnvelopeCopy([structuredClone(env2)], env2, emptyBaseline)).toBe(true);
+
+  // Prior-turn identical envelope raises baseline to 1 so replay is not suppressed.
+  const withPrior = captureEnvelopeBaseline([env1], env2);
+  expect(withPrior.priorCount).toBe(1);
+  expect(hasEnvelopeCopy([structuredClone(env1)], env2, withPrior)).toBe(false);
+  expect(hasEnvelopeCopy([env1, mergedClone], env2, withPrior)).toBe(true);
+
+  // Adjacent identical envelopes merged into one user message still count as 2 parts.
+  const twoMerged: AgentMessage = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawText}` },
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawText}` },
+    ],
+    timestamp: 101,
+  };
+  expect(hasEnvelopeCopy([twoMerged], env2, withPrior)).toBe(true);
+
+  // A new compactionSummary resets the baseline so post-compaction clones still match.
+  const summary = {
+    role: "compactionSummary",
+    summary: "Compacted",
+    tokensBefore: 5000,
+    timestamp: 102,
+  } as unknown as AgentMessage;
+  expect(hasEnvelopeCopy([summary, mergedClone], env2, withPrior)).toBe(true);
+
+  // Cloned workspaceEnv helper ignores tool results and quoted prose.
+  const ws = markWorkspaceEnv(
+    buildEnvelope([`${WORKSPACE_ENV_HEADER}\nenv(/a/.env): KEY_A`], 1000, false, 1)!.message,
+  );
+  const wsText = (ws as unknown as { content: [{ type: "text"; text: string }] }).content[0].text;
+  const wsMerged: AgentMessage = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${wsText}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main" },
+    ],
+    timestamp: 2,
+  };
+  const wsTool = {
+    role: "toolResult",
+    toolCallId: "t1",
+    content: [{ type: "text", text: wsText }],
+  } as AgentMessage;
+  expect(isClonedWorkspaceEnvMessage(wsMerged, WORKSPACE_ENV_HEADER)).toBe(true);
+  expect(isClonedWorkspaceEnvMessage(wsTool, WORKSPACE_ENV_HEADER)).toBe(false);
+  expect(
+    isClonedWorkspaceEnvMessage(
+      { role: "user", content: `quoted ${wsText}`, timestamp: 3 },
+      WORKSPACE_ENV_HEADER,
+    ),
+  ).toBe(false);
 });

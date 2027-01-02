@@ -979,4 +979,62 @@ it("does not let a text-identical prior-turn envelope suppress current-turn memo
   const turn2Retry = await engine.assemble({ ...params, prompt: "second", messages: turn2Raw });
   expect(turn2Retry.messages).toEqual([u0, env1, env2]);
   expect(turn2Retry.messages[2]).toBe(env2);
+
+  // If OpenClaw clones env1 with a timestamp prefix and still omits env2, env2 is still replayed.
+  const rawEnv1 = (env1 as unknown as { content: [{ type: "text"; text: string }] }).content[0]
+    .text;
+  const clonedEnv1 = {
+    role: "user",
+    content: [{ type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv1}` }],
+    timestamp: 10,
+  };
+  const turn2RetryClonedPrior = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [u0, clonedEnv1] as never,
+  });
+  expect(turn2RetryClonedPrior.messages).toEqual([u0, clonedEnv1, env2]);
+  expect(turn2RetryClonedPrior.messages[2]).toBe(env2);
+
+  // If OpenClaw clones/timestamps/merges env2 alongside env1, no duplicate copy is appended.
+  const mergedEnv2 = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawEnv1}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main" },
+    ],
+    timestamp: 11,
+  };
+  const turn2AlreadyMerged = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [u0, env1, mergedEnv2] as never,
+  });
+  expect(turn2AlreadyMerged.messages).toEqual([u0, env1, mergedEnv2]);
+});
+
+it("does not duplicate a memoized contributor envelope after host clone, timestamp prefix, and multi-part merge", async () => {
+  const { engine, add, capture } = setup();
+  add("hindsight-memory", async () => ({ ephemeralContext: "TURN-MEMO" }));
+
+  capture("r1");
+  const u0 = { role: "user", content: "hello", timestamp: 1 } as never;
+  const first = await engine.assemble({ ...params, prompt: "ask", messages: [u0] });
+  expect(first.messages).toHaveLength(2);
+  const env = first.messages[1] as unknown as { content: [{ type: "text"; text: string }] };
+  const mergedClone = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${env.content[0].text}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main | session=agent:example:main" },
+    ],
+    timestamp: 2,
+  };
+  const runtimeCtx = { role: "user", content: "OpenClaw runtime context:", timestamp: 3 };
+  const retryInput = [u0, mergedClone, runtimeCtx];
+  const retry = await engine.assemble({ ...params, prompt: "ask", messages: retryInput as never });
+  expect(retry.messages).toHaveLength(retryInput.length);
+  for (let i = 0; i < retryInput.length; i++) {
+    expect(retry.messages[i]).toBe(retryInput[i]);
+  }
 });

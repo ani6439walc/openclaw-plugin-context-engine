@@ -1447,5 +1447,130 @@ it("does not let a retained prior-turn workspaceEnv suppress current-turn tool-l
     messages: historyAfterA as never,
   });
   expect(turnBRetry.messages.filter((m) => isWorkspaceEnvMessage(m))).toEqual([wsA, wsB]);
+
+  // Same-turn retry where wsB was cloned, timestamp-prefixed, and merged with a Runtime part
+  // while wsA stays in history must not append a second wsB copy or rewrite the prior prefix.
+  const rawWsB = (wsB as unknown as { content: [{ type: "text"; text: string }] }).content[0].text;
+  const mergedWsB = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${rawWsB}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main | session=agent:example:main" },
+    ],
+    timestamp: 123,
+  };
+  const mergedInput = [...historyAfterA, mergedWsB];
+  const turnBMerged = await engine.assemble({
+    ...session,
+    prompt: "check service B",
+    messages: mergedInput as never,
+  });
+  expect(turnBMerged.messages).toHaveLength(mergedInput.length);
+  for (let i = 0; i < mergedInput.length; i++) {
+    expect(turnBMerged.messages[i]).toBe(mergedInput[i]);
+  }
   vi.useRealTimers();
+});
+
+it("does not duplicate workspaceEnv when OpenClaw clones, timestamps, and merges it into a multi-part user message", async () => {
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, "REAL_KEY=1\n");
+  const hooks = new Map<string, (...args: any[]) => unknown>();
+  let engine!: UnifiedContextEngine;
+  const api = {
+    runtime: {
+      state: {
+        openKeyedStoreV2: () => ({
+          lookup: async () => undefined,
+          registerIfAbsent: async () => true,
+        }),
+      },
+    },
+    logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() },
+    pluginConfig: { workspaceEnv: { enabled: true, envFiles: [envPath] } },
+    config: {},
+    registerContextEngine: (_id: string, factory: (ctx: unknown) => UnifiedContextEngine) => {
+      engine = factory({ workspaceDir: "/factory" });
+    },
+    on: (id: string, fn: (...args: any[]) => unknown) => hooks.set(id, fn),
+    lifecycle: { onDispose: () => {} },
+    agent: { events: { registerAgentEventSubscription: () => {} } },
+  };
+  plugin.register!(api as unknown as OpenClawPluginApi);
+
+  const session = { sessionId: "dup-clone", sessionKey: "agent:main:cron:test" };
+  hooks.get("before_model_resolve")!({}, { ...session, runId: "r-dup", trigger: "user" });
+  const u0 = { role: "user", content: "cron preamble", timestamp: 1 } as never;
+  const first = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [u0],
+  });
+  const ws = first.messages.find((m) => isWorkspaceEnvMessage(m)) as unknown as {
+    content: [{ type: "text"; text: string }];
+  };
+  expect(ws).toBeDefined();
+
+  // Simulate OpenClaw cloning ws, prepending a timestamp, and merging a Runtime text part.
+  const mergedClone = {
+    role: "user",
+    content: [
+      { type: "text", text: `[Sun 2027-01-03 00:00 GMT+8] ${ws.content[0].text}` },
+      { type: "text", text: "Runtime: name=Ani | agent=main | session=agent:main:cron:test" },
+    ],
+    timestamp: 2,
+  };
+  const runtimeCtx = { role: "user", content: "OpenClaw runtime context:", timestamp: 3 };
+  const retryInput = [u0, mergedClone, runtimeCtx];
+  const retry = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: retryInput as never,
+  });
+  expect(retry.messages).toHaveLength(retryInput.length);
+  for (let i = 0; i < retryInput.length; i++) {
+    expect(retry.messages[i]).toBe(retryInput[i]);
+  }
+  expect(
+    retry.messages.filter((m) => JSON.stringify(m).includes("[workspace_env] (names/paths only")),
+  ).toHaveLength(1);
+
+  // Without a tracked turn (promptless tool loop after restart), a cloned same-turn copy
+  // also suppresses duplication, while a cloned prior-turn copy before a completed assistant
+  // reply does not suppress current-turn injection.
+  const freshEngine = boot({ workspaceEnv: { enabled: true, envFiles: [envPath] } });
+  const sameTurnPromptless = [
+    u0,
+    mergedClone,
+    { role: "assistant", content: [{ type: "toolCall", id: "c1" }] },
+    { role: "toolResult", toolCallId: "c1", content: "HTTP 401 Unauthorized" },
+  ];
+  const noDup = await freshEngine.assemble({
+    sessionId: "no-turn-same",
+    sessionKey: "agent:example:main",
+    prompt: undefined,
+    messages: sameTurnPromptless as never,
+  });
+  expect(noDup.messages).toHaveLength(sameTurnPromptless.length);
+
+  const nextTurnPromptless = [
+    u0,
+    mergedClone,
+    { role: "assistant", content: "done previous turn" },
+    { role: "user", content: "new turn" },
+    { role: "assistant", content: [{ type: "toolCall", id: "c2" }] },
+    { role: "toolResult", toolCallId: "c2", content: "HTTP 401 Unauthorized" },
+  ];
+  const injected = await freshEngine.assemble({
+    sessionId: "no-turn-next",
+    sessionKey: "agent:example:main",
+    prompt: undefined,
+    messages: nextTurnPromptless as never,
+  });
+  expect(injected.messages).toHaveLength(nextTurnPromptless.length + 1);
+  for (let i = 0; i < nextTurnPromptless.length; i++) {
+    expect(injected.messages[i]).toBe(nextTurnPromptless[i]);
+  }
+  expect(isWorkspaceEnvMessage(injected.messages.at(-1)!)).toBe(true);
 });
