@@ -14,8 +14,7 @@ import {
   buildEnvelope,
   estimateTokens,
   isInternalTurn,
-  stripEnvelopes,
-  isEnvelopeMessage,
+  stripEnvelopesBeforeCompaction,
   isNotesMessage,
   isWorkspaceEnvMessage,
   markWorkspaceEnv,
@@ -45,6 +44,15 @@ function providerId(settings: Params["runtimeSettings"]): string | undefined {
 
 function agentIdOf(run: Run, sessionKey: string | undefined): string | undefined {
   return run?.agentId ?? /^agent:([^:]+):/.exec(sessionKey ?? "")?.[1];
+}
+
+function hasWorkspaceEnvInCurrentTurn(messages: readonly Message[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isWorkspaceEnvMessage(msg)) return true;
+    if (msg.role === "assistant" && !isMidTurn(msg)) return false;
+  }
+  return false;
 }
 
 type Status = TurnContextAttemptRecord["status"];
@@ -234,10 +242,14 @@ export class UnifiedContextEngine implements ContextEngine {
    */
   async assemble(params: Params): ReturnType<ContextEngine["assemble"]> {
     // Replayed messages can hold earlier notes, even if guidance does not apply any more.
+    // Notes before the latest compactionSummary belong to pre-compaction history and are
+    // dropped rather than anchored in-place, so placement always uses the same compaction boundary.
     const placed = params.messages.findLastIndex(isNotesMessage);
-    const kept = placed < 0 ? undefined : params.messages[placed];
-    const messages = kept ? params.messages.filter((m) => !isNotesMessage(m)) : params.messages;
-    const rest = kept ? { ...params, messages } : params;
+    const summaryIndex = params.messages.findLastIndex((m) => m.role === "compactionSummary");
+    const hasNotes = placed >= 0;
+    const kept = placed > summaryIndex ? params.messages[placed] : undefined;
+    const messages = hasNotes ? params.messages.filter((m) => !isNotesMessage(m)) : params.messages;
+    const rest = hasNotes ? { ...params, messages } : params;
     const replaying = params.prompt === undefined;
     const { note: candidate, turn } = this.prepareNote(rest);
     // Notes that are there already went before the current message.
@@ -248,22 +260,26 @@ export class UnifiedContextEngine implements ContextEngine {
       (turn &&
         !(replaying && isMidTurn(messages.at(-1))) &&
         turnStart(messages, turn) !== undefined);
-    if (!candidate || !placeable) return this.assembleContributors(rest);
+    if (!candidate || !placeable) return this.assembleContributors(rest, undefined, turn);
     // Empty until the budget check. Assembly can end before it, or while it waits.
     const checked: { note?: Message } = {};
     // Charge contributors only for a note that fits, before they fill the rest.
-    const result = await this.assembleContributors(rest, (headroom) => {
-      const cost = estimateTokens([candidate]);
-      if (cost > headroom) return 0;
-      checked.note = inPlace && hasSameText(kept, candidate) ? kept : candidate;
-      return cost;
-    });
+    const result = await this.assembleContributors(
+      rest,
+      (headroom) => {
+        const cost = estimateTokens([candidate]);
+        if (cost > headroom) return 0;
+        checked.note = inPlace && hasSameText(kept, candidate) ? kept : candidate;
+        return cost;
+      },
+      turn,
+    );
     const { note } = checked;
     const before = inPlace
       ? params.messages.slice(0, placed).filter((m) => !isNotesMessage(m))
       : [];
     const index = inPlace
-      ? (result.messages.some(isEnvelopeMessage) ? before : stripEnvelopes(before)).length
+      ? stripEnvelopesBeforeCompaction(before).length
       : turn && turnStart(result.messages, turn);
     if (!note || index === undefined || this.lifecycle.disposed) return result;
     return {
@@ -287,18 +303,18 @@ export class UnifiedContextEngine implements ContextEngine {
       const config = this.getConfig();
       const { enabled, agents } = config.modelGuidance;
       // A memory flush writes files for the host. Nobody reads a reply.
-      if (!config.enabled || !enabled || (run ?? turn)?.trigger === "memory") return {};
+      if (!config.enabled || !enabled || (run ?? turn)?.trigger === "memory") return { turn };
       // The host names the agent even if the run capture and the session key do not.
       const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
       const agentId =
         typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, params.sessionKey);
-      if (agents && (agentId === undefined || !agents.includes(agentId))) return {};
+      if (agents && (agentId === undefined || !agents.includes(agentId))) return { turn };
       const provider = providerId(params.runtimeSettings);
       const guidance = modelGuidance(config.modelGuidance, params.model, provider);
-      if (!guidance) return {};
+      if (!guidance) return { turn };
       const { ephemeralCacheOptOut } = config;
       const envelope = buildEnvelope([guidance], Infinity, ephemeralCacheOptOut, turn?.startedAtMs);
-      return envelope ? { note: markNotes(envelope.message), turn } : {};
+      return envelope ? { note: markNotes(envelope.message), turn } : { turn };
     } catch {
       return {};
     }
@@ -307,10 +323,11 @@ export class UnifiedContextEngine implements ContextEngine {
   private async assembleContributors(
     params: Params,
     reserve: (headroom: number) => number = () => 0,
+    turn?: ReturnType<TurnLifecycle["turn"]>,
   ): ReturnType<ContextEngine["assemble"]> {
     const started = performance.now();
     const produced = await this.assembleRegistered(params, reserve);
-    return this.appendWorkspace(produced, params, started);
+    return this.appendWorkspace(produced, params, started, turn);
   }
 
   /** Contributor fan-out and its memo. Workspace env is applied after every return. */
@@ -336,15 +353,10 @@ export class UnifiedContextEngine implements ContextEngine {
         const messages = projectCompactedMessages(params.messages, state, params);
         return { messages, estimatedTokens: estimateTokens(messages) };
       }
-      // A promptless re-assemble is still this turn: keep a marked envelope for in-place refresh.
-      // A new user prompt is a memo miss and drops only marked synthetic envelopes, not quoted text.
-      const replay = Boolean(memo) || params.prompt === undefined;
+      // Preserve prior-turn envelopes append-only across turns so provider prefix caches stay intact.
+      // Always apply compaction-boundary cleanup identically on initial assembly and memoized retries.
       const messages = appendCompactionSummaryRecallHint(
-        projectCompactedMessages(
-          replay ? params.messages : stripEnvelopes(params.messages),
-          state,
-          params,
-        ),
+        projectCompactedMessages(stripEnvelopesBeforeCompaction(params.messages), state, params),
         params,
       );
       base = { messages, estimatedTokens: estimateTokens(messages) };
@@ -352,8 +364,7 @@ export class UnifiedContextEngine implements ContextEngine {
       const headroom = available - reserve(available);
       if (memo) {
         const envelope = memo.envelopeMessage;
-        if (!envelope || messages.some(isEnvelopeMessage) || isMidTurn(messages.at(-1)))
-          return base;
+        if (!envelope || messages.includes(envelope) || isMidTurn(messages.at(-1))) return base;
         const cost = estimateTokens([envelope]);
         return headroom >= Math.max(cost, config.minHeadroomTokens)
           ? { messages: [...messages, envelope], estimatedTokens: base.estimatedTokens + cost }
@@ -485,29 +496,49 @@ export class UnifiedContextEngine implements ContextEngine {
   }
 
   /**
-   * Names and paths only, after contributor assembly. A memo hit still reaches here.
-   * Timeout or abort drops this block and keeps every contributor message already built.
+   * Names and paths only, after contributor assembly. Strictly append-only within a run:
+   * never overwrites or deletes a previously sent workspaceEnv message, injects at most once
+   * per run with a stable turn timestamp, and keeps every contributor message on timeout/abort.
    */
   private async appendWorkspace(
     produced: { messages: Message[]; estimatedTokens: number },
     params: Params,
     started: number,
+    turn?: ReturnType<TurnLifecycle["turn"]>,
   ): ReturnType<ContextEngine["assemble"]> {
-    const dropMarked = (): { messages: Message[]; estimatedTokens: number } => {
-      if (!produced.messages.some((message) => isWorkspaceEnvMessage(message))) return produced;
-      const messages = produced.messages.filter((message) => !isWorkspaceEnvMessage(message));
-      return { messages, estimatedTokens: estimateTokens(messages) };
-    };
     try {
       const config = this.getConfig();
       const { lifecycle } = this;
-      if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled)
-        return dropMarked();
       const promptMissing = params.prompt === undefined;
+      // Same-run guard: if this run already injected a workspaceEnv message, never overwrite,
+      // delete, or duplicate it. On a failover retry whose messages omit it, reuse the exact
+      // same message object if workspaceEnv is still enabled and fits headroom.
+      const priorInRun = turn?.workspaceEnvMessage;
+      if (priorInRun) {
+        if (produced.messages.includes(priorInRun)) {
+          return produced;
+        }
+        if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return produced;
+        const available =
+          params.tokenBudget === undefined
+            ? Infinity
+            : params.tokenBudget - produced.estimatedTokens;
+        const cost = estimateTokens([priorInRun]);
+        return available >= Math.max(cost, config.minHeadroomTokens)
+          ? {
+              messages: [...produced.messages, priorInRun],
+              estimatedTokens: produced.estimatedTokens + cost,
+            }
+          : produced;
+      }
+      if (!turn && promptMissing && hasWorkspaceEnvInCurrentTurn(produced.messages)) {
+        return produced;
+      }
+      if (lifecycle.disposed || !config.enabled || !config.workspaceEnv.enabled) return produced;
       const prompt = params.prompt ?? "";
       const run = lifecycle.capture.lookup(params);
-      if (run?.trigger === "memory") return dropMarked();
-      if (!promptMissing && (!prompt.trim() || isInternalTurn(prompt))) return dropMarked();
+      if (run?.trigger === "memory") return produced;
+      if (!promptMissing && (!prompt.trim() || isInternalTurn(prompt))) return produced;
       const hostAgent: unknown = params.runtimeContext?.sessionTarget?.agentId;
       const agentId =
         typeof hostAgent === "string" && hostAgent ? hostAgent : agentIdOf(run, params.sessionKey);
@@ -521,6 +552,7 @@ export class UnifiedContextEngine implements ContextEngine {
         block = await prepareWorkspaceEnv({
           config: config.workspaceEnv,
           agentId,
+          sessionKey: params.sessionKey,
           prompt,
           promptMissing,
           messages: produced.messages,
@@ -530,28 +562,26 @@ export class UnifiedContextEngine implements ContextEngine {
       } finally {
         lifecycle.finish(controller);
       }
-      if (lifecycle.disposed || !block) return dropMarked();
+      if (lifecycle.disposed || !block) return produced;
       const fresh = this.getConfig();
-      if (!fresh.enabled || !fresh.workspaceEnv.enabled) return dropMarked();
+      if (!fresh.enabled || !fresh.workspaceEnv.enabled) return produced;
       const headroom =
-        params.tokenBudget === undefined
-          ? Infinity
-          : params.tokenBudget - dropMarked().estimatedTokens;
+        params.tokenBudget === undefined ? Infinity : params.tokenBudget - produced.estimatedTokens;
       if (headroom < fresh.minHeadroomTokens) return produced;
       const maxChars = Math.min(fresh.maxInjectedChars, headroom * 4);
-      const envelope = buildEnvelope([block], maxChars, fresh.ephemeralCacheOptOut);
-      if (!envelope) return dropMarked();
+      const stableTimestamp = turn?.startedAtMs ?? run?.capturedAtMs ?? 0;
+      const envelope = buildEnvelope(
+        [block],
+        maxChars,
+        fresh.ephemeralCacheOptOut,
+        stableTimestamp,
+      );
+      if (!envelope) return produced;
       markWorkspaceEnv(envelope.message);
-      const index = produced.messages.findIndex((message) => isWorkspaceEnvMessage(message));
-      if (index >= 0) {
-        const messages = produced.messages.slice();
-        messages[index] = envelope.message;
-        return { messages, estimatedTokens: estimateTokens(messages) };
-      }
-      const base = dropMarked();
+      if (turn) turn.workspaceEnvMessage = envelope.message;
       return {
-        messages: [...base.messages, envelope.message],
-        estimatedTokens: base.estimatedTokens + estimateTokens([envelope.message]),
+        messages: [...produced.messages, envelope.message],
+        estimatedTokens: produced.estimatedTokens + estimateTokens([envelope.message]),
       };
     } catch {
       return produced;

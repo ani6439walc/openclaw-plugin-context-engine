@@ -100,6 +100,8 @@ interface Turn {
   trigger?: string;
   /** The host reported the end of the run, so the next call starts another turn. */
   settled?: boolean;
+  /** Workspace-env message already injected in this run (max 1 per run, append-only). */
+  workspaceEnvMessage?: AgentMessage;
 }
 interface TurnInput {
   sessionId: string;

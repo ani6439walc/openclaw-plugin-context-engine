@@ -3,6 +3,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import type { UnifiedContextEngine } from "./engine.js";
 import plugin from "./index.js";
 import { GUIDANCE } from "./model-guidance.js";
+import { buildEnvelope } from "./envelope.js";
 import {
   TURN_CONTEXT_REGISTRY_SYMBOL,
   getOrCreateTurnContextRegistry,
@@ -908,4 +909,35 @@ it("strips notes that reach a later turn's history and stores nothing", async ()
   expect(store.registerIfAbsent.mock.calls).toEqual([
     [expect.stringMatching(/^[a-f0-9]{64}$/), true],
   ]);
+});
+it("drops pre-compaction notes when a later compactionSummary follows them and keeps toolCall/toolResult adjacent", async () => {
+  const { engine } = setup();
+  const initial = await engine.assemble(turn("grok-4.7"));
+  const oldNote = initial.messages.at(-1)!;
+  const u0 = user("oldest", 1);
+  const envA = buildEnvelope(["A"], 1000, false, 2)!.message;
+  const envB = buildEnvelope(["B"], 1000, false, 3)!.message;
+  const envC = buildEnvelope(["C"], 1000, false, 4)!.message;
+  const currentUser = user("current", 6);
+  const replay = [u0, envA, envB, envC, oldNote, summary, currentUser, toolCall, toolResult];
+
+  // Promptless mid-turn replay: pre-compaction envelopes & oldNote are dropped cleanly,
+  // and toolCall/toolResult remain adjacent (never split by a stale insertion index).
+  const replayed = await engine.assemble(turn("grok-4.7", { prompt: undefined, messages: replay }));
+  expect(replayed.messages).toEqual([u0, summary, currentUser, toolCall, toolResult]);
+  const callIdx = replayed.messages.indexOf(toolCall);
+  const resultIdx = replayed.messages.indexOf(toolResult);
+  expect(callIdx).toBeGreaterThanOrEqual(0);
+  expect(resultIdx).toBe(callIdx + 1);
+
+  // When the post-compaction input is named (r1:user), guidance re-anchors safely before it
+  // and still keeps toolCall/toolResult adjacent.
+  const namedCurrent = stored("current", "r1:user", 6);
+  const namedReplay = [u0, envA, envB, envC, oldNote, summary, namedCurrent, toolCall, toolResult];
+  const anchored = await engine.assemble(
+    turn("grok-4.7", { prompt: "current", messages: namedReplay }),
+  );
+  expect(count(anchored.messages)).toBe(1);
+  expect(noteAt(anchored.messages)).toBe(anchored.messages.indexOf(namedCurrent) - 1);
+  expect(anchored.messages.indexOf(toolResult)).toBe(anchored.messages.indexOf(toolCall) + 1);
 });

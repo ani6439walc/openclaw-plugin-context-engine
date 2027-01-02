@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { buildEnvelope, markWorkspaceEnv, stripEnvelopes, estimateTokens } from "./envelope.js";
+import {
+  buildEnvelope,
+  markWorkspaceEnv,
+  stripEnvelopes,
+  stripEnvelopesBeforeCompaction,
+  estimateTokens,
+} from "./envelope.js";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 
 function freeze(value: unknown): void {
@@ -64,4 +70,30 @@ it("strips marked synthetic envelopes and keeps a user message that only quotes 
   expect(stripEnvelopes(plain)).toBe(plain);
   expect(messages).toHaveLength(4);
   expect(estimateTokens([quoted])).toBeGreaterThan(0);
+});
+
+it("stripEnvelopesBeforeCompaction preserves normal turns and strips only pre-compaction synthetic envelopes", () => {
+  const quoted: AgentMessage = {
+    role: "user",
+    content: '<openclaw_turn_context version="1">quoted</openclaw_turn_context>',
+    timestamp: 1,
+  };
+  const oldSynthetic = buildEnvelope(["old-turn"], 1000, false, 2)!.message;
+  const oldWs = markWorkspaceEnv(buildEnvelope(["old-ws"], 1000, false, 3)!.message);
+  const summary = {
+    role: "compactionSummary",
+    summary: "Earlier summary",
+    tokensBefore: 5000,
+    timestamp: 4,
+  } as unknown as AgentMessage;
+  const postSynthetic = buildEnvelope(["post-compaction"], 1000, false, 5)!.message;
+
+  const normalHistory = [quoted, oldSynthetic, oldWs];
+  expect(stripEnvelopesBeforeCompaction(normalHistory)).toBe(normalHistory);
+
+  const summaryAtStart = [summary, postSynthetic];
+  expect(stripEnvelopesBeforeCompaction(summaryAtStart)).toBe(summaryAtStart);
+
+  const withCompaction = [quoted, oldSynthetic, oldWs, summary, postSynthetic];
+  expect(stripEnvelopesBeforeCompaction(withCompaction)).toEqual([quoted, summary, postSynthetic]);
 });
