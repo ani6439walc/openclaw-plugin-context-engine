@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 
 const OPEN = '<openclaw_turn_context version="1">';
@@ -69,8 +68,6 @@ const LEADING_TIMESTAMP_RE = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*
 
 export interface EnvelopePresenceBaseline {
   priorCount: number;
-  priorPartCounts: WeakMap<AgentMessage, number>;
-  summaryFingerprint?: string;
 }
 
 function stripLeadingTimestamp(text: string): string {
@@ -89,99 +86,46 @@ function userTextParts(msg: AgentMessage): string[] {
     .map((b) => b.text);
 }
 
-function summaryBoundaryFingerprint(messages: readonly AgentMessage[]): string | undefined {
+function countMatchingEnvelopeParts(messages: readonly AgentMessage[], expected: string): number {
+  if (!expected || !hasEnvelope(expected)) return 0;
   const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
-  if (summaryIndex < 0) return undefined;
-  const record = messages[summaryIndex] as {
-    id?: unknown;
-    firstKeptEntryId?: unknown;
-    timestamp?: unknown;
-    tokensBefore?: unknown;
-    summary?: unknown;
-  };
-  const raw = JSON.stringify([
-    typeof record.id === "string" ? record.id : null,
-    typeof record.firstKeptEntryId === "string" ? record.firstKeptEntryId : null,
-    typeof record.timestamp === "number" || typeof record.timestamp === "string"
-      ? record.timestamp
-      : null,
-    typeof record.tokensBefore === "number" ? record.tokensBefore : null,
-    typeof record.summary === "string" ? record.summary : null,
-  ]);
-  return createHash("sha256").update(raw).digest("hex");
-}
-
-function countMatchingPartsInMessage(msg: AgentMessage, expected: string): number {
   let count = 0;
-  for (const part of userTextParts(msg)) {
-    if (stripLeadingTimestamp(part) === expected) count++;
+  for (let i = summaryIndex + 1; i < messages.length; i++) {
+    for (const part of userTextParts(messages[i]!)) {
+      if (stripLeadingTimestamp(part) === expected) count++;
+    }
   }
   return count;
 }
 
 /**
- * Records how many post-compaction text parts (and per-message counts) already carry
- * `target`'s envelope text before `target` is appended, keyed to the raw host compaction
- * boundary so identical prior-turn envelopes never suppress replay (even when surviving
- * across a replaced compactionSummary or when a recall hint toggles on the same summary)
- * while cloned/timestamp-prefixed/merged same-turn copies still deduplicate.
+ * Records how many post-compaction text parts already carry `target`'s envelope text
+ * before `target` is appended. Because host-cloned envelopes lose object identity, only
+ * a matching count strictly greater than `priorCount` proves a current-turn copy is
+ * present; an unproven text match never suppresses replay (including across a replaced
+ * compaction boundary where a surviving prior envelope may be cloned).
  */
 export function captureEnvelopeBaseline(
   messages: readonly AgentMessage[],
   target: AgentMessage,
-  rawBoundaryMessages: readonly AgentMessage[] = messages,
 ): EnvelopePresenceBaseline {
-  const expected = userText(target);
-  const priorPartCounts = new WeakMap<AgentMessage, number>();
-  let priorCount = 0;
-  if (expected && hasEnvelope(expected)) {
-    const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
-    for (let i = summaryIndex + 1; i < messages.length; i++) {
-      const msg = messages[i]!;
-      const hits = countMatchingPartsInMessage(msg, expected);
-      if (hits > 0) {
-        priorPartCounts.set(msg, hits);
-        priorCount += hits;
-      }
-    }
-  }
   return {
-    priorCount,
-    priorPartCounts,
-    summaryFingerprint: summaryBoundaryFingerprint(rawBoundaryMessages),
+    priorCount: countMatchingEnvelopeParts(messages, userText(target)),
   };
 }
 
 /**
- * True when `target` is already present in `messages`, either by object identity or as
- * a cloned user message (optionally timestamp-prefixed and/or merged into multi-part
- * content) beyond the count that existed prior to emitting `target`.
+ * True when `target` is already present in `messages`, either by exact object identity
+ * or by having more post-compaction matching text parts (tolerating OpenClaw's leading
+ * timestamp prefix and multi-part user merging) than existed before emitting `target`.
  */
 export function hasEnvelopeCopy(
   messages: readonly AgentMessage[],
   target: AgentMessage,
   baseline: EnvelopePresenceBaseline,
-  rawBoundaryMessages: readonly AgentMessage[] = messages,
 ): boolean {
   if (messages.includes(target)) return true;
-  const expected = userText(target);
-  if (!expected || !hasEnvelope(expected)) return false;
-  const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
-  let total = 0;
-  let survivingPrior = 0;
-  for (let i = summaryIndex + 1; i < messages.length; i++) {
-    const msg = messages[i]!;
-    const hits = countMatchingPartsInMessage(msg, expected);
-    if (hits > 0) {
-      total += hits;
-      const recorded = baseline.priorPartCounts.get(msg) ?? 0;
-      survivingPrior += Math.min(hits, recorded);
-    }
-  }
-  const currentSummary = summaryBoundaryFingerprint(rawBoundaryMessages);
-  const priorCount =
-    currentSummary !== baseline.summaryFingerprint ? survivingPrior : baseline.priorCount;
-  return total > priorCount;
+  return countMatchingEnvelopeParts(messages, userText(target)) > baseline.priorCount;
 }
 
 /**

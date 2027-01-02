@@ -144,7 +144,8 @@ it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a base
   };
   expect(hasEnvelopeCopy([twoMerged], env2, withPrior)).toBe(true);
 
-  // A new compactionSummary resets the baseline whether count grows (0->1) or replaces (1->1).
+  // Across compaction boundaries, only an exact object reference or a count strictly above
+  // `priorCount` proves the current envelope is present; an unproven text match never suppresses replay.
   const summaryA = {
     role: "compactionSummary",
     summary: "Compacted A",
@@ -157,19 +158,27 @@ it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a base
     tokensBefore: 6000,
     timestamp: 103,
   } as unknown as AgentMessage;
-  expect(hasEnvelopeCopy([summaryA, mergedClone], env2, withPrior)).toBe(true);
+  const withSummaryAEmpty = captureEnvelopeBaseline([summaryA], env2);
+  expect(withSummaryAEmpty.priorCount).toBe(0);
+  expect(hasEnvelopeCopy([summaryB, mergedClone], env2, withSummaryAEmpty)).toBe(true);
+
   const withSummaryAPrior = captureEnvelopeBaseline([summaryA, env1], env2);
   expect(withSummaryAPrior.priorCount).toBe(1);
   // Same summary retains baseline so cloned prior envelope does not suppress replay.
   expect(hasEnvelopeCopy([summaryA, structuredClone(env1)], env2, withSummaryAPrior)).toBe(false);
-  // Replacing summaryA with summaryB (still 1 summary) resets baseline for retained clone & omitted envelope.
-  expect(hasEnvelopeCopy([summaryB, mergedClone], env2, withSummaryAPrior)).toBe(true);
+  // Replacing summaryA with summaryB (1->1): exact current ref dedups, excess count dedups,
+  // omitted current replays, and surviving prior (same ref OR clone) never suppresses replay.
+  expect(hasEnvelopeCopy([summaryB, env2], env2, withSummaryAPrior)).toBe(true);
   expect(hasEnvelopeCopy([summaryB], env2, withSummaryAPrior)).toBe(false);
-  // Surviving prior envelope object across summaryA -> summaryB must NOT suppress replay.
   expect(hasEnvelopeCopy([summaryB, env1], env2, withSummaryAPrior)).toBe(false);
+  expect(hasEnvelopeCopy([summaryB, structuredClone(env1)], env2, withSummaryAPrior)).toBe(false);
+  expect(hasEnvelopeCopy([summaryB, mergedClone], env2, withSummaryAPrior)).toBe(false);
   expect(hasEnvelopeCopy([summaryB, env1, mergedClone], env2, withSummaryAPrior)).toBe(true);
+  expect(
+    hasEnvelopeCopy([summaryB, structuredClone(env1), mergedClone], env2, withSummaryAPrior),
+  ).toBe(true);
 
-  // Two summaries differing only by string timestamp are distinct boundaries.
+  // Two summaries differing only by string timestamp follow the same fail-safe replay rule.
   const strTsA = {
     role: "compactionSummary",
     summary: "Same summary",
@@ -183,20 +192,19 @@ it("deduplicates cloned, timestamp-prefixed, and merged envelopes against a base
     timestamp: "2027-01-03T00:05:00.000Z",
   } as unknown as AgentMessage;
   const withStrTsA = captureEnvelopeBaseline([strTsA, env1], env2);
-  expect(hasEnvelopeCopy([strTsB, mergedClone], env2, withStrTsA)).toBe(true);
+  expect(hasEnvelopeCopy([strTsB, structuredClone(env1)], env2, withStrTsA)).toBe(false);
   expect(hasEnvelopeCopy([strTsB, env1], env2, withStrTsA)).toBe(false);
+  expect(hasEnvelopeCopy([strTsB, env1, mergedClone], env2, withStrTsA)).toBe(true);
 
-  // Raw boundary separation: recall-hint text change on the same raw summary keeps the baseline.
+  // Recall-hint text changes on the same raw summary do not disturb the baseline.
   const projectedSummaryA = {
     role: "compactionSummary",
     summary: "Compacted A\n\n[Compacted history: ...]",
     tokensBefore: 5000,
     timestamp: 102,
   } as unknown as AgentMessage;
-  const rawBase = captureEnvelopeBaseline([projectedSummaryA, env1], env2, [summaryA, env1]);
-  expect(hasEnvelopeCopy([summaryA, structuredClone(env1)], env2, rawBase, [summaryA, env1])).toBe(
-    false,
-  );
+  const rawBase = captureEnvelopeBaseline([projectedSummaryA, env1], env2);
+  expect(hasEnvelopeCopy([summaryA, structuredClone(env1)], env2, rawBase)).toBe(false);
 
   // Cloned workspaceEnv helper requires canonical header line and ignores tool results and quoted prose.
   const ws = markWorkspaceEnv(

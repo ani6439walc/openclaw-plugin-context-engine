@@ -1078,13 +1078,22 @@ it("resets contributor memo baseline when compactionSummary is replaced (1->1)",
     timestamp: 3,
   };
 
-  // Replacing summaryA with summaryB (1->1) while retaining cloned env2 must NOT duplicate.
-  const replacedRetained = await engine.assemble({
+  // Replacing summaryA with summaryB (1->1) while retaining both env1 and cloned env2 (2 > 1)
+  // MUST NOT duplicate.
+  const replacedBothRetained = await engine.assemble({
     ...params,
     prompt: "second",
-    messages: [summaryB, clonedEnv2] as never,
+    messages: [summaryB, env1, clonedEnv2] as never,
   });
-  expect(replacedRetained.messages).toEqual([summaryB, clonedEnv2]);
+  expect(replacedBothRetained.messages).toEqual([summaryB, env1, clonedEnv2]);
+
+  // Replacing summaryA with summaryB (1->1) with exact env2 object ref MUST NOT duplicate.
+  const replacedExactRef = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, env2] as never,
+  });
+  expect(replacedExactRef.messages).toEqual([summaryB, env2]);
 
   // Replacing summaryA with summaryB (1->1) while omitting env2 MUST replay env2.
   const replacedOmitted = await engine.assemble({
@@ -1104,6 +1113,17 @@ it("resets contributor memo baseline when compactionSummary is replaced (1->1)",
   });
   expect(replacedSurvivingPrior.messages).toEqual([summaryB, env1, env2]);
   expect(replacedSurvivingPrior.messages[2]).toBe(env2);
+
+  // Replacing summaryA with summaryB (1->1) while structuredClone(env1) survives (env2 omitted)
+  // MUST still replay env2 rather than suppressing replay on an unproven text match.
+  const clonedPrior = structuredClone(env1);
+  const replacedClonedPrior = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: [summaryB, clonedPrior] as never,
+  });
+  expect(replacedClonedPrior.messages).toEqual([summaryB, clonedPrior, env2]);
+  expect(replacedClonedPrior.messages[2]).toBe(env2);
 
   // Same raw summaryA with recall hint toggled on retry (availableTools adds sessions_history)
   // and only a cloned prior env1 must still replay env2 (3 messages, not 2).

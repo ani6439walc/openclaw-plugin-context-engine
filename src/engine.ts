@@ -371,7 +371,7 @@ export class UnifiedContextEngine implements ContextEngine {
         const alreadyPresent =
           envelope !== null &&
           (memo.envelopeBaseline
-            ? hasEnvelopeCopy(messages, envelope, memo.envelopeBaseline, params.messages)
+            ? hasEnvelopeCopy(messages, envelope, memo.envelopeBaseline)
             : messages.includes(envelope));
         if (!envelope || alreadyPresent || isMidTurn(messages.at(-1))) return base;
         const cost = estimateTokens([envelope]);
@@ -380,9 +380,7 @@ export class UnifiedContextEngine implements ContextEngine {
           : base;
       }
       const remember = (message: Params["messages"][number] | null) => {
-        const baseline = message
-          ? captureEnvelopeBaseline(messages, message, params.messages)
-          : undefined;
+        const baseline = message ? captureEnvelopeBaseline(messages, message) : undefined;
         lifecycle.remember(memoKey, sessionId, run?.runId, message, baseline);
       };
       if (run?.trigger !== "memory" && (!prompt.trim() || isInternalTurn(prompt))) return base;
@@ -528,12 +526,7 @@ export class UnifiedContextEngine implements ContextEngine {
       const priorInRun = turn?.workspaceEnvMessage;
       if (priorInRun) {
         const alreadyPresent = turn?.workspaceEnvBaseline
-          ? hasEnvelopeCopy(
-              produced.messages,
-              priorInRun,
-              turn.workspaceEnvBaseline,
-              params.messages,
-            )
+          ? hasEnvelopeCopy(produced.messages, priorInRun, turn.workspaceEnvBaseline)
           : produced.messages.includes(priorInRun);
         if (alreadyPresent) {
           return produced;
@@ -600,11 +593,7 @@ export class UnifiedContextEngine implements ContextEngine {
       markWorkspaceEnv(envelope.message);
       if (turn) {
         turn.workspaceEnvMessage = envelope.message;
-        turn.workspaceEnvBaseline = captureEnvelopeBaseline(
-          produced.messages,
-          envelope.message,
-          params.messages,
-        );
+        turn.workspaceEnvBaseline = captureEnvelopeBaseline(produced.messages, envelope.message);
       }
       return {
         messages: [...produced.messages, envelope.message],

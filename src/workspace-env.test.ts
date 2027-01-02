@@ -1674,13 +1674,22 @@ it("resets workspaceEnv baseline when compactionSummary is replaced (1->1)", asy
     timestamp: 5,
   };
 
-  // Replacing summaryA with summaryB (1->1) while retaining cloned wsB must NOT duplicate.
-  const retained = await engine.assemble({
+  // Replacing summaryA with summaryB (1->1) while retaining both wsA and cloned wsB (2 > 1)
+  // MUST NOT duplicate.
+  const bothRetained = await engine.assemble({
     ...session,
     prompt: "HTTP 401",
-    messages: [summaryB, clonedWsB] as never,
+    messages: [summaryB, wsA, clonedWsB] as never,
   });
-  expect(retained.messages).toEqual([summaryB, clonedWsB]);
+  expect(bothRetained.messages).toEqual([summaryB, wsA, clonedWsB]);
+
+  // Replacing summaryA with summaryB (1->1) with exact wsB object ref MUST NOT duplicate.
+  const exactRef = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryB, wsB] as never,
+  });
+  expect(exactRef.messages).toEqual([summaryB, wsB]);
 
   // Replacing summaryA with summaryB (1->1) while omitting wsB MUST replay exact wsB.
   const omitted = await engine.assemble({
@@ -1700,6 +1709,17 @@ it("resets workspaceEnv baseline when compactionSummary is replaced (1->1)", asy
   });
   expect(survivingPrior.messages).toEqual([summaryB, wsA, wsB]);
   expect(survivingPrior.messages[2]).toBe(wsB);
+
+  // Replacing summaryA with summaryB (1->1) while structuredClone(wsA) survives (wsB omitted)
+  // MUST still replay exact wsB rather than suppressing replay on an unproven text match.
+  const clonedPriorWsA = structuredClone(wsA);
+  const clonedSurvivingPrior = await engine.assemble({
+    ...session,
+    prompt: "HTTP 401",
+    messages: [summaryB, clonedPriorWsA] as never,
+  });
+  expect(clonedSurvivingPrior.messages).toEqual([summaryB, clonedPriorWsA, wsB]);
+  expect(clonedSurvivingPrior.messages[2]).toBe(wsB);
 
   // Same raw summaryA with recall hint toggled on retry (availableTools adds sessions_history)
   // and only a cloned prior wsA must still replay exact wsB.
