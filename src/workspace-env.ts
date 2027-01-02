@@ -63,31 +63,43 @@ export function setWorkspaceEnvIoForTests(io: WorkspaceEnvIo | undefined): void 
 }
 
 const NAME_RE = /^[A-Z][A-Z0-9_]+$/;
-const WORD_KEYWORDS = [
-  "unauthorized",
-  "forbidden",
-  "password",
+const EXCLUDED_SESSION_RE = /(?:^|:)(?:pr-review|kata-duty)(?::|$)/i;
+const HTTP_AUTH_STATUS_RE =
+  /(?:(?:\bhttp(?:\/[0-9.]+)?|\bstatus(?:\s*code)?|\bcode|\berror|\breturned|\bgot|\bresponse)\s*[:=]?\s*(?:401|403)(?![0-9])|(?<![0-9])(?:401\s+unauthorized|403\s+forbidden)(?![A-Za-z0-9_]))/i;
+const AUTH_FAILURE_RE =
+  /(?<![A-Za-z0-9_])(?:unauthorized|authentication\s+failed|auth\s+failed|login\s+failed|invalid\s+api[\s_-]?key|missing\s+api[\s_-]?key|api[\s_-]?key\s+(?:rejected|invalid|missing|expired|required)|invalid\s+(?:token|credentials?|secret)|missing\s+(?:token|credentials?|secret|env)|expired\s+token|permission\s+denied|access\s+denied|bad\s+credentials|EACCES)(?![A-Za-z0-9_])/i;
+const CRED_ENOENT_RE =
+  /(?:\bENOENT\b[\s\S]{0,160}(?:\.env(?![A-Za-z0-9_.-])|credential|creds?|token|secret|api[\s_-]?key)|(?:\.env(?![A-Za-z0-9_.-])|credential|creds?|token|secret|api[\s_-]?key)[\s\S]{0,160}\bENOENT\b)/i;
+const CJK_AUTH_RE =
+  /密碼錯誤|缺少憑證|找不到憑證|憑證錯誤|憑證無效|憑證過期|驗證失敗|認證失敗|授權失敗|權限不足|環境變數在哪|有哪些憑證|憑證路徑/;
+const DOTENV_RE = /(?<![A-Za-z0-9_])\.env(?![A-Za-z0-9_.-])/i;
+const GENERIC_PARENT_DIRS = new Set([
+  "app",
+  "cfg",
+  "config",
+  "configs",
+  "cred",
+  "creds",
   "credential",
-  "apikey",
-  "api_key",
-  "oauth",
-  "token",
-  "secret",
-  "sudo",
-  "auth",
-  "ssh",
+  "credentials",
+  "etc",
+  "home",
   "key",
-];
-const WORD_RE = new RegExp(`(?<![A-Za-z0-9_])(?:${WORD_KEYWORDS.join("|")})(?![A-Za-z0-9_])`, "i");
-const STATUS_RE = /(?<![0-9])(?:401|403)(?![0-9])/;
-const PHRASE_RE = /api key/i;
-const CJK_RE = /密碼|憑證/;
-const DOTENV_RE = /\.env/i;
+  "keys",
+  "opt",
+  "root",
+  "secret",
+  "secrets",
+  "tmp",
+  "token",
+  "tokens",
+  "usr",
+  "var",
+]);
 
 const MAX_ENV_FILES = 3;
 const MAX_NAMES = 20;
 const MAX_CREDS = 8;
-const MIN_PREFIX = 4;
 export const MAX_LISTED_PATHS = 32;
 export const MAX_TRIGGER_KEYWORDS = 32;
 export const MAX_LABEL_CHARS = 64;
@@ -155,6 +167,8 @@ export function normalizeWorkspaceEnv(config: WorkspaceEnvConfig): WorkspaceEnvC
 export interface WorkspaceEnvInput {
   config: WorkspaceEnvConfig;
   agentId?: string;
+  /** Session key for default exclusions (`*:pr-review:*`, `*:kata-duty:*`). */
+  sessionKey?: string;
   /** Current user message. Empty when the host omitted the prompt. */
   prompt: string;
   /** True when assemble() was called without a prompt (same-turn tool loop). */
@@ -183,6 +197,7 @@ async function assembleWorkspaceEnv(
 ): Promise<string | undefined> {
   const { config } = input;
   if (!config.enabled || signal?.aborted) return;
+  if (input.sessionKey && EXCLUDED_SESSION_RE.test(input.sessionKey)) return;
   if (config.agents && (input.agentId === undefined || !config.agents.includes(input.agentId)))
     return;
   const io = input.io ?? ioOverride ?? defaultIo;
@@ -297,11 +312,11 @@ function isContextEnvelope(message: { role?: string; content?: unknown } | undef
 
 function keywordHit(text: string): boolean {
   return (
-    PHRASE_RE.test(text) ||
-    DOTENV_RE.test(text) ||
-    CJK_RE.test(text) ||
-    STATUS_RE.test(text) ||
-    WORD_RE.test(text)
+    HTTP_AUTH_STATUS_RE.test(text) ||
+    AUTH_FAILURE_RE.test(text) ||
+    CRED_ENOENT_RE.test(text) ||
+    CJK_AUTH_RE.test(text) ||
+    DOTENV_RE.test(text)
   );
 }
 
@@ -316,24 +331,22 @@ function extraHit(text: string, keywords: readonly string[]): boolean {
 }
 
 function nameSignals(name: string): string[] {
-  const signals = [name];
-  const parts = name.split("_");
-  if (parts.length < 2) return signals;
-  let acc = "";
-  for (let i = 0; i < parts.length - 1; i++) {
-    acc = acc ? `${acc}_${parts[i]}` : parts[i]!;
-    if (acc.length >= MIN_PREFIX) signals.push(acc);
-  }
-  return signals;
+  return [name];
 }
 
 function pathSignals(filePath: string): string[] {
   const base = path.basename(filePath);
   const parent = path.basename(path.dirname(filePath));
   const signals: string[] = [];
-  for (const part of [base, parent]) {
-    if (!part || part === "." || part === ".." || part.length < 2) continue;
-    signals.push(part);
+  if (base && base !== "." && base !== ".." && base.length >= 2) signals.push(base);
+  if (
+    parent &&
+    parent !== "." &&
+    parent !== ".." &&
+    parent.length >= 2 &&
+    !GENERIC_PARENT_DIRS.has(parent.toLowerCase())
+  ) {
+    signals.push(parent);
   }
   return signals;
 }

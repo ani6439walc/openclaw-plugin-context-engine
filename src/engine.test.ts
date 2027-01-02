@@ -894,3 +894,53 @@ it("applies compactionSummary recall hint alongside selective tool-result compac
   expect(summaryMsg.summary).toBe("Earlier summary.");
   expect(toolResult.content[0].text).toBe("X".repeat(2000));
 });
+
+it("preserves prior-turn envelopes append-only across turns and strips only before compactionSummary", async () => {
+  const { engine, add, capture, hook } = setup();
+  let turnNum = 0;
+  add("hindsight-memory", async () => ({ ephemeralContext: `MEMORY-${++turnNum}` }));
+
+  // Turn 1 (request=1)
+  capture("r1");
+  const u0 = { role: "user", content: "hi", timestamp: 1 } as never;
+  const turn1 = await engine.assemble({ ...params, prompt: "first", messages: [u0] });
+  expect(turn1.messages).toHaveLength(2);
+  const env1 = turn1.messages[1];
+  expect(JSON.stringify(env1)).toContain("MEMORY-1");
+  hook("agent_end", { success: true }, { ...identity, runId: "r1" });
+
+  // Turn 2 (request=1): prior history including env1 must keep exact indices & object identity.
+  capture("r2");
+  const u1 = { role: "user", content: "first", timestamp: 2 } as never;
+  const a1 = { role: "assistant", content: "reply 1", timestamp: 3 } as never;
+  const turn2History = [u0, env1, u1, a1];
+  const turn2 = await engine.assemble({
+    ...params,
+    prompt: "second",
+    messages: turn2History as never,
+  });
+  expect(turn2.messages).toHaveLength(turn2History.length + 1);
+  for (let i = 0; i < turn2History.length; i++) {
+    expect(turn2.messages[i]).toBe(turn2History[i]);
+  }
+  expect(JSON.stringify(turn2.messages[4])).toContain("MEMORY-2");
+  hook("agent_end", { success: true }, { ...identity, runId: "r2" });
+
+  // Turn 3 after compactionSummary: synthetic envelopes before compactionSummary are stripped.
+  capture("r3");
+  const summary = {
+    role: "compactionSummary",
+    summary: "Compacted",
+    tokensBefore: 10000,
+    timestamp: 4,
+  } as never;
+  const turn3 = await engine.assemble({
+    ...params,
+    prompt: "third",
+    messages: [u0, env1, summary] as never,
+  });
+  expect(turn3.messages[0]).toBe(u0);
+  expect(turn3.messages[1]).toBe(summary);
+  expect(turn3.messages).toHaveLength(3);
+  expect(JSON.stringify(turn3.messages[2])).toContain("MEMORY-3");
+});

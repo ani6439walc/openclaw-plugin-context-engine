@@ -77,12 +77,36 @@ export function isSyntheticEnvelope(msg: object): boolean {
 }
 
 /**
- * Drops synthetic turn-context envelopes on a contributor memo miss.
+ * Drops synthetic turn-context envelopes on explicit cleanup.
  * Same-array when nothing is marked, so a replayed history keeps its identity.
  */
 export function stripEnvelopes(messages: AgentMessage[]) {
   if (!messages.some((msg) => isSyntheticEnvelope(msg))) return messages;
   return messages.filter((msg) => !isSyntheticEnvelope(msg));
+}
+
+/**
+ * Strips synthetic turn-context envelopes only before the latest compactionSummary.
+ * Across normal turns (no compaction boundary), prior envelopes stay in place (append-only)
+ * so message indices are never rewritten and provider prompt prefix caches remain intact.
+ */
+export function stripEnvelopesBeforeCompaction(messages: AgentMessage[]): AgentMessage[] {
+  const summaryIndex = messages.findLastIndex((msg) => msg.role === "compactionSummary");
+  if (summaryIndex <= 0) return messages;
+  let hasPriorSynthetic = false;
+  for (let i = 0; i < summaryIndex; i++) {
+    if (isSyntheticEnvelope(messages[i]!)) {
+      hasPriorSynthetic = true;
+      break;
+    }
+  }
+  if (!hasPriorSynthetic) return messages;
+  const kept: AgentMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (i < summaryIndex && isSyntheticEnvelope(messages[i]!)) continue;
+    kept.push(messages[i]!);
+  }
+  return kept;
 }
 
 export function buildEnvelope(

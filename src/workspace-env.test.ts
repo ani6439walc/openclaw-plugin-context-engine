@@ -271,7 +271,7 @@ it("does not treat a value or a quoted inner assignment as a trigger or a name",
   const { io, reads } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
   expect(await render("hello weather", io)).toBeUndefined();
   expect(reads).toEqual([]);
-  const block = await render("sudo failed", io, { labels: { REAL_KEY: "portal" } });
+  const block = await render("permission denied", io, { labels: { REAL_KEY: "portal" } });
   expect(block).toContain("PLAIN_FLAG");
   expect(block).toContain("REAL_KEY (portal)");
   expect(block).not.toContain("FAKE_KEY");
@@ -283,7 +283,9 @@ it("reuses a warm mtime cache and does not reread until a trigger sees a change"
   const text = `FOO_BAR=${CANARY}\n`;
   const files = { [ENV]: { text, mtimeMs: 5, size: 20 } };
   const { io, reads } = fakeIo(files);
-  expect(await render("401", io, { labels: { FOO_BAR: "alpha" } })).toContain("FOO_BAR (alpha)");
+  expect(await render("HTTP 401", io, { labels: { FOO_BAR: "alpha" } })).toContain(
+    "FOO_BAR (alpha)",
+  );
   expect(await render("403 forbidden", io, { labels: { FOO_BAR: "alpha" } })).toContain("FOO_BAR");
   expect(reads).toEqual([ENV]);
   files[ENV].size = 21;
@@ -304,13 +306,13 @@ it("uses a real file mtime cache and does not reread an unchanged env file", asy
   const pinned = new Date(1_700_000_000_000);
   utimesSync(filePath, pinned, pinned);
   const base = cfg({ envFiles: [filePath] });
-  const first = await prepareWorkspaceEnv({ config: base, prompt: "401", messages: [] });
+  const first = await prepareWorkspaceEnv({ config: base, prompt: "HTTP 401", messages: [] });
   expect(first).toContain("FOO_NAME");
   expect(first).not.toContain(COMMENT_CANARY);
   expect(first).not.toContain("secret-one");
   writeFileSync(filePath, body2);
   utimesSync(filePath, pinned, pinned);
-  const cached = await prepareWorkspaceEnv({ config: base, prompt: "403", messages: [] });
+  const cached = await prepareWorkspaceEnv({ config: base, prompt: "HTTP 403", messages: [] });
   expect(cached).toContain("FOO_NAME");
   expect(cached).not.toContain("BAR_NAME");
   const bumped = new Date(pinned.getTime() + 5000);
@@ -327,7 +329,7 @@ it("uses a real file mtime cache and does not reread an unchanged env file", asy
   expect(fresh).not.toContain(COMMENT_CANARY);
 });
 
-it("matches name prefixes only after a warm cache, and never reads credential files", async () => {
+it("matches exact env names only after a warm cache, ignores loose prefixes, and never reads credential files", async () => {
   const text = [
     `UNIFI_API_KEY=${CANARY}`,
     `HOME_ASSISTANT_TOKEN=${CANARY}`,
@@ -342,11 +344,11 @@ it("matches name prefixes only after a warm cache, and never reads credential fi
   });
   const config = cfg({ envFiles: [ENV], credentialPaths: [CRED, missing, "/cfg/dokploy"] });
   expect(
-    await prepareWorkspaceEnv({ config, prompt: "unifi is down", messages: [], io }),
+    await prepareWorkspaceEnv({ config, prompt: "UNIFI_API_KEY missing", messages: [], io }),
   ).toBeUndefined();
   expect(reads).toEqual([]);
 
-  const unifi = await prepareWorkspaceEnv({ config, prompt: "401", messages: [], io });
+  const unifi = await prepareWorkspaceEnv({ config, prompt: "HTTP 401", messages: [], io });
   expect(unifi).toContain(`env(${ENV}):`);
   expect(unifi).toContain("UNIFI_API_KEY");
   expect(unifi).toContain(`creds: ${CRED}`);
@@ -356,15 +358,24 @@ it("matches name prefixes only after a warm cache, and never reads credential fi
   expect(unifi).not.toContain(CRED_CANARY);
   expect(reads).toEqual([ENV]);
 
+  // Exact env var names match on warm cache; loose prefixes like "home" or "unifi" do not.
   expect(
-    await prepareWorkspaceEnv({ config, prompt: "unifi is down", messages: [], io }),
+    await prepareWorkspaceEnv({ config, prompt: "check UNIFI_API_KEY", messages: [], io }),
   ).toContain("UNIFI_API_KEY");
   expect(
-    await prepareWorkspaceEnv({ config, prompt: "home_assistant offline", messages: [], io }),
+    await prepareWorkspaceEnv({
+      config,
+      prompt: "check HOME_ASSISTANT_TOKEN",
+      messages: [],
+      io,
+    }),
   ).toContain("HOME_ASSISTANT_TOKEN");
   expect(
     await prepareWorkspaceEnv({ config, prompt: "home directory listing", messages: [], io }),
-  ).toContain("HOME_ASSISTANT_TOKEN");
+  ).toBeUndefined();
+  expect(
+    await prepareWorkspaceEnv({ config, prompt: "home-infra/kubernetes PR", messages: [], io }),
+  ).toBeUndefined();
   expect(
     await prepareWorkspaceEnv({ config, prompt: "see AB now", messages: [], io }),
   ).toBeUndefined();
@@ -375,7 +386,7 @@ it("matches name prefixes only after a warm cache, and never reads credential fi
     await prepareWorkspaceEnv({ config, prompt: "where is ani.token", messages: [], io }),
   ).toContain(CRED);
   expect(
-    await prepareWorkspaceEnv({ config, prompt: "hindsight recall", messages: [], io }),
+    await prepareWorkspaceEnv({ config, prompt: "check HINDSIGHT_API_KEY", messages: [], io }),
   ).toContain("HINDSIGHT_API_KEY");
   expect(reads).toEqual([ENV]);
 });
@@ -385,7 +396,7 @@ it("scans only the current turn, each piece cut to 4096 characters", async () =>
   const { io, reads } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
   const previous = [
     { role: "user", content: "earlier" },
-    { role: "toolResult", content: [{ type: "text", text: `upstream 403 ${CANARY}` }] },
+    { role: "toolResult", content: [{ type: "text", text: `upstream returned 403 ${CANARY}` }] },
   ];
   expect(await render("what happened", io, {}, previous)).toBeUndefined();
   expect(reads).toEqual([]);
@@ -401,7 +412,7 @@ it("scans only the current turn, each piece cut to 4096 characters", async () =>
     "WORKSPACE_TOKEN",
   );
 
-  const hidden = `${"y".repeat(4096)}401`;
+  const hidden = `${"y".repeat(4096)}HTTP 401`;
   resetWorkspaceEnvCache();
   const quiet = fakeIo({ [ENV]: { text, mtimeMs: 1, size: text.length } });
   expect(
@@ -424,7 +435,7 @@ it("scans only the current turn, each piece cut to 4096 characters", async () =>
     messages: [
       { role: "user", content: "hello" },
       { role: "toolResult", content: "z".repeat(5000) },
-      { role: "toolResult", content: "401" },
+      { role: "toolResult", content: "HTTP 401" },
     ],
     io: quiet.io,
   });
@@ -444,7 +455,7 @@ it("scans only the current turn, each piece cut to 4096 characters", async () =>
           role: "toolResult",
           content: [
             { type: "text", text: "y".repeat(4096) },
-            { type: "text", text: "401" },
+            { type: "text", text: "HTTP 401" },
           ],
         },
       ],
@@ -460,7 +471,7 @@ it("does not rescan a previous turn when the next prompt repeats its text", asyn
   const done = [
     { role: "user", content: "繼續" },
     { role: "assistant", content: [{ type: "toolCall", id: "c" }] },
-    { role: "toolResult", content: "401" },
+    { role: "toolResult", content: "HTTP 401" },
     { role: "assistant", content: "done" },
   ];
   expect(await render("繼續", io, {}, done)).toBeUndefined();
@@ -483,7 +494,7 @@ it("drops names that exist only inside a quoted multiline value, including the c
     "REAL_KEY=1",
   ].join("\n");
   const { io } = fakeIo({ [ENV]: { text, mtimeMs: 1, size: Buffer.byteLength(text) } });
-  const block = await render("401", io);
+  const block = await render("HTTP 401", io);
   expect(block).toContain("REAL_KEY");
   expect(block).not.toContain("INNER_KEY");
   expect(block).not.toContain("FAKE_SECRET");
@@ -500,7 +511,7 @@ it("rejects an env file that shares a credential inode and does not read it", as
   });
   const block = await prepareWorkspaceEnv({
     config: cfg({ envFiles: ["/app/.env"], credentialPaths: ["/secret"] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
     io,
   });
@@ -520,7 +531,7 @@ it("fails open on missing or non-files and skips an env file larger than 64 KiB"
   });
   const block = await prepareWorkspaceEnv({
     config: cfg({ envFiles: ["/missing/.env", dir, "/huge.env", ENV], credentialPaths: [dir] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
     io,
   });
@@ -538,13 +549,13 @@ it("skips an oversized env file whose quoted value crosses 64 KiB", async () => 
   const { io, reads } = fakeIo({
     [ENV]: { text, mtimeMs: 1, size: Buffer.byteLength(text) },
   });
-  const block = await render("401", io);
+  const block = await render("HTTP 401", io);
   expect(block).toBeUndefined();
   expect(reads).toEqual([]);
   const lying = fakeIo({
     [ENV]: { text, mtimeMs: 2, size: 32 },
   });
-  const probed = await render("401", lying.io);
+  const probed = await render("HTTP 401", lying.io);
   expect(probed ?? "").not.toContain("FAKE_KEY");
   expect(probed ?? "").not.toContain("REAL_KEY");
   expect(probed ?? "").not.toContain("OUTER");
@@ -574,7 +585,7 @@ it("returns on abort without waiting for a hung read to close", async () => {
   const started = Date.now();
   const block = await prepareWorkspaceEnv({
     config: cfg({ envFiles: [ENV] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
     io,
     budgetMs: 40,
@@ -618,7 +629,7 @@ it("returns when abort fires while close is still pending after a finished read"
   const started = Date.now();
   const block = await prepareWorkspaceEnv({
     config: cfg({ envFiles: [ENV] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
     io,
     signal: ctrl.signal,
@@ -638,7 +649,7 @@ it("evicts the oldest cache entry past 64 paths", async () => {
   for (let i = 0; i < 65; i++) {
     await prepareWorkspaceEnv({
       config: cfg({ envFiles: [`/e/${i}.env`] }),
-      prompt: "401",
+      prompt: "HTTP 401",
       messages: [],
       io,
     });
@@ -646,7 +657,7 @@ it("evicts the oldest cache entry past 64 paths", async () => {
   reads.length = 0;
   await prepareWorkspaceEnv({
     config: cfg({ envFiles: ["/e/0.env"] }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
     io,
   });
@@ -654,7 +665,7 @@ it("evicts the oldest cache entry past 64 paths", async () => {
   reads.length = 0;
   await prepareWorkspaceEnv({
     config: cfg({ envFiles: ["/e/64.env"] }),
-    prompt: "403",
+    prompt: "HTTP 403",
     messages: [],
     io,
   });
@@ -676,7 +687,7 @@ it("bounds a long inventory on one block", async () => {
       envFiles,
       credentialPaths: Object.keys(files).filter((filePath) => filePath.startsWith("/cred")),
     }),
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
     io,
   });
@@ -731,7 +742,7 @@ function body(messages: unknown): string {
   return JSON.stringify(messages);
 }
 
-it("does not inject by default, strips the envelope next turn, and keeps the history prefix", async () => {
+it("does not inject by default, and preserves prior-turn envelope append-only across turns", async () => {
   const dir = tempDir();
   const envPath = path.join(dir, ".env");
   const credDir = path.join(dir, "incident-claims");
@@ -746,7 +757,7 @@ it("does not inject by default, strips the envelope next turn, and keeps the his
   const casual = await quiet.assemble({
     sessionId: "quiet",
     sessionKey: "agent:example:main",
-    prompt: "401 unauthorized .env password",
+    prompt: "HTTP 401 unauthorized .env",
     messages: [],
   });
   expect(body(casual.messages)).not.toContain("[workspace_env]");
@@ -780,17 +791,20 @@ it("does not inject by default, strips the envelope next turn, and keeps the his
   expect(rendered).not.toContain(CANARY);
   expect(rendered).not.toContain(CRED_CANARY);
 
+  // Next turn (request=1) keeps all prior message indices and references intact (append-only)
+  // so prompt prefix cache is never rewritten, and does not inject a new workspaceEnv block.
   const assistant = { role: "assistant", content: "done" };
+  const priorHistory = [...first.messages, assistant];
   const second = await engine.assemble({
     ...params,
     prompt: "the weather looks clear today",
-    messages: [...first.messages, assistant] as never,
+    messages: priorHistory as never,
   });
+  expect(second.messages).toHaveLength(priorHistory.length);
+  for (let i = 0; i < priorHistory.length; i++) {
+    expect(second.messages[i]).toBe(priorHistory[i]);
+  }
   const later = body(second.messages);
-  expect(second.messages[0]).toBe(user);
-  expect(second.messages.at(-1)).toBe(assistant);
-  expect(later).not.toContain("openclaw_turn_context");
-  expect(later).not.toContain("[workspace_env]");
   expect(later).not.toContain(CANARY);
   expect(later).not.toContain("FAKE_KEY");
   expect(later).not.toContain(COMMENT_CANARY);
@@ -926,19 +940,30 @@ it("isolates turns, follows a same-turn tool result after a memo hit, and honors
   const positive = await engine.assemble({
     ...session,
     sessionId: "disable",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [],
   });
   expect(body(positive.messages)).toContain("[workspace_env]");
   live = { workspaceEnv: { enabled: false, envFiles: [envPath] } };
-  const disabled = await engine.assemble({
+  // Disabling workspaceEnv prevents new injections without mutating prior history.
+  const disabledFresh = await engine.assemble({
+    ...session,
+    sessionId: "disable-fresh",
+    prompt: "HTTP 401 again",
+    messages: [],
+  });
+  expect(body(disabledFresh.messages)).not.toContain("[workspace_env]");
+  expect(body(disabledFresh.messages)).not.toContain(CANARY);
+  const disabledExisting = await engine.assemble({
     ...session,
     sessionId: "disable",
-    prompt: "401 again",
+    prompt: "HTTP 401 again",
     messages: positive.messages,
   });
-  expect(body(disabled.messages)).not.toContain("[workspace_env]");
-  expect(body(disabled.messages)).not.toContain(CANARY);
+  expect(disabledExisting.messages).toHaveLength(positive.messages.length + 1);
+  expect(disabledExisting.messages[0]).toBe(positive.messages[0]);
+  expect(disabledExisting.messages[1]).toBe(positive.messages[1]);
+  expect(disabledExisting.messages.filter((m) => isWorkspaceEnvMessage(m))).toHaveLength(1);
 });
 
 it("skips only workspaceEnv when its budget expires and still returns contributors", async () => {
@@ -984,7 +1009,7 @@ it("puts workspace names in their own envelope beside other contributors", async
   const result = await engine.assemble({
     sessionId: "tools",
     sessionKey: "agent:example:main",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [
       { role: "user", content: "what happened" },
       {
@@ -1077,47 +1102,198 @@ it("keeps ordinary messages that mention workspace markers", async () => {
   const triggered = await on.assemble({
     sessionId: "mention-hit",
     sessionKey: "agent:example:main",
-    prompt: "401",
+    prompt: "HTTP 401",
     messages: [tool] as never,
   });
   expect(triggered.messages).toContain(tool);
   expect(triggered.messages.some((message) => isWorkspaceEnvMessage(message))).toBe(true);
 });
 
-it("replaces a same-turn workspace envelope in place and strips it on the next turn", async () => {
+it("keeps workspaceEnv strictly append-only across same-run tool loops (no overwrite, no delete, max 1 per run) and across turns", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(1_750_000_000_000);
   const dir = tempDir();
   const envPath = path.join(dir, ".env");
   writeFileSync(envPath, "REAL_KEY=1\n");
   const engine = boot({ workspaceEnv: { enabled: true, envFiles: [envPath] } });
   const session = { sessionId: "pos", sessionKey: "agent:example:main" };
+  const initialUser = { role: "user", content: "go" };
   const first = await engine.assemble({
     ...session,
-    prompt: "401",
-    messages: [{ role: "user", content: "go" }] as never,
+    prompt: "HTTP 401",
+    messages: [initialUser] as never,
   });
   const markedAt = first.messages.findIndex((message) => isWorkspaceEnvMessage(message));
   expect(markedAt).toBe(first.messages.length - 1);
-  const tool = { role: "toolResult", toolCallId: "c", content: "401" };
+  const injectedMsg = first.messages[markedAt];
+
+  // Advance clock across multiple tool-loop turns in the same run.
+  vi.advanceTimersByTime(15_000);
+  const toolAuth = { role: "toolResult", toolCallId: "c1", content: "HTTP 403 Forbidden" };
   const second = await engine.assemble({
     ...session,
     prompt: undefined,
     messages: [
       ...first.messages,
-      { role: "assistant", content: [{ type: "toolCall", id: "c" }] },
-      tool,
+      { role: "assistant", content: [{ type: "toolCall", id: "c1" }] },
+      toolAuth,
     ] as never,
   });
-  const again = second.messages.findIndex((message) => isWorkspaceEnvMessage(message));
-  expect(again).toBe(markedAt);
-  expect(second.messages.indexOf(tool as never)).toBeGreaterThan(again);
+  // Exact same object reference (no overwrite, no new timestamp, no second injection).
+  expect(second.messages[markedAt]).toBe(injectedMsg);
+  expect(second.messages.filter((m) => isWorkspaceEnvMessage(m))).toHaveLength(1);
+  expect(second.messages.indexOf(toolAuth as never)).toBeGreaterThan(markedAt);
+
+  // Subsequent tool result with NO auth error must NOT delete the previously sent workspaceEnv.
+  vi.advanceTimersByTime(15_000);
+  const toolOk = { role: "toolResult", toolCallId: "c2", content: "ok" };
   const third = await engine.assemble({
     ...session,
-    prompt: "the weather looks clear",
-    messages: second.messages,
+    prompt: undefined,
+    messages: [
+      ...second.messages,
+      { role: "assistant", content: [{ type: "toolCall", id: "c2" }] },
+      toolOk,
+    ] as never,
   });
-  expect(third.messages.some((message) => isWorkspaceEnvMessage(message))).toBe(false);
-  expect(body(third.messages)).not.toContain("[workspace_env]");
-  expect(third.messages).toContain(tool);
+  expect(third.messages[markedAt]).toBe(injectedMsg);
+  expect(third.messages.filter((m) => isWorkspaceEnvMessage(m))).toHaveLength(1);
+
+  // Next user turn (request=1) keeps every prior message at its exact index (append-only).
+  const assistantDone = { role: "assistant", content: "resolved" };
+  const turn2Input = [...third.messages, assistantDone];
+  const turn2 = await engine.assemble({
+    ...session,
+    prompt: "the weather looks clear",
+    messages: turn2Input as never,
+  });
+  expect(turn2.messages).toHaveLength(turn2Input.length);
+  for (let i = 0; i < turn2Input.length; i++) {
+    expect(turn2.messages[i]).toBe(turn2Input[i]);
+  }
+  vi.useRealTimers();
+});
+
+it("injects at most once per run when triggered mid-tool-loop and never drops or overwrites later", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(1_750_000_000_000);
+  const dir = tempDir();
+  const envPath = path.join(dir, ".env");
+  writeFileSync(envPath, "REAL_KEY=1\n");
+  const engine = boot({ workspaceEnv: { enabled: true, envFiles: [envPath] } });
+  const session = { sessionId: "mid-loop", sessionKey: "agent:example:main" };
+
+  // Request 1: casual prompt -> no workspaceEnv.
+  const req1 = await engine.assemble({
+    ...session,
+    prompt: "check service health",
+    messages: [],
+  });
+  expect(req1.messages.some((m) => isWorkspaceEnvMessage(m))).toBe(false);
+
+  // Request 2: toolResult has HTTP 401 -> strictly appended at tail with stable turn timestamp.
+  vi.advanceTimersByTime(5_000);
+  const req2Input = [
+    { role: "user", content: "check service health" },
+    { role: "assistant", content: [{ type: "toolCall", id: "t1" }] },
+    { role: "toolResult", toolCallId: "t1", content: "HTTP/1.1 401 Unauthorized" },
+  ];
+  const req2 = await engine.assemble({
+    ...session,
+    prompt: undefined,
+    messages: req2Input as never,
+  });
+  expect(req2.messages).toHaveLength(req2Input.length + 1);
+  const wsMsg = req2.messages.at(-1)!;
+  expect(isWorkspaceEnvMessage(wsMsg)).toBe(true);
+  expect((wsMsg as { timestamp?: number }).timestamp).toBe(1_750_000_000_000);
+
+  // Request 3: another toolResult with HTTP 403 -> no overwrite, no second injection.
+  vi.advanceTimersByTime(5_000);
+  const req3Input = [
+    ...req2.messages,
+    { role: "assistant", content: [{ type: "toolCall", id: "t2" }] },
+    { role: "toolResult", toolCallId: "t2", content: "HTTP 403 Forbidden" },
+  ];
+  const req3 = await engine.assemble({
+    ...session,
+    prompt: undefined,
+    messages: req3Input as never,
+  });
+  expect(req3.messages).toHaveLength(req3Input.length);
+  expect(req3.messages[req2Input.length]).toBe(wsMsg);
+  expect(req3.messages.filter((m) => isWorkspaceEnvMessage(m))).toHaveLength(1);
+  vi.useRealTimers();
+});
+
+it("does not false-trigger on PR review code diffs and excludes pr-review / kata-duty sessions", async () => {
+  const text = `UNIFI_API_KEY=${CANARY}\nHOME_ASSISTANT_TOKEN=${CANARY}\n`;
+  const { io, reads, stats } = fakeIo({
+    [ENV]: { text, mtimeMs: 1, size: text.length },
+    [CRED]: { text: CRED_CANARY, mtimeMs: 1, size: 4 },
+  });
+  const config = cfg({ envFiles: [ENV], credentialPaths: [CRED] });
+
+  // PR diff / code snippets containing broad words like key, token, auth, secret, password, api_key, PR #401.
+  const codeDiffs = [
+    "diff --git a/src/auth.ts b/src/auth.ts\n+const api_key = process.env.API_KEY;\n+export function verifyToken(token: string, secret: string, password: string) { return key; }",
+    "Review PR #401 on home-infra/kubernetes: check Secret manifest, oauth config, ssh key, sudoers, and .env.example on line 403",
+    "ENOENT: no such file or directory, open '/tmp/build-output.json'",
+  ];
+  for (const diff of codeDiffs) {
+    expect(
+      await prepareWorkspaceEnv({
+        config,
+        agentId: "main",
+        sessionKey: "agent:main:discord:direct:123",
+        prompt: diff,
+        messages: [],
+        io,
+      }),
+    ).toBeUndefined();
+  }
+  expect(reads).toEqual([]);
+  expect(stats).toEqual([]);
+
+  // Excluded sessions stay silent even on explicit auth failures.
+  for (const excludedKey of [
+    "agent:main:pr-review:home-infra:kubernetes:pr-529",
+    "agent:main:kata-duty:slot-1",
+    "agent:main:pr-review",
+    "agent:main:kata-duty",
+  ]) {
+    expect(
+      await prepareWorkspaceEnv({
+        config,
+        agentId: "main",
+        sessionKey: excludedKey,
+        prompt: "HTTP 401 Unauthorized: invalid api key",
+        messages: [],
+        io,
+      }),
+    ).toBeUndefined();
+  }
+  expect(reads).toEqual([]);
+
+  // Explicit auth failure signals still trigger on normal sessions.
+  for (const signalPrompt of [
+    "HTTP 401",
+    "status: 403",
+    "authentication failed",
+    "invalid api key",
+    "permission denied",
+    "ENOENT: no such file or directory, open '/home/user/.env'",
+  ]) {
+    const block = await prepareWorkspaceEnv({
+      config,
+      agentId: "main",
+      sessionKey: "agent:main:discord:direct:123",
+      prompt: signalPrompt,
+      messages: [],
+      io,
+    });
+    expect(block, `expected trigger for: ${signalPrompt}`).toContain("UNIFI_API_KEY");
+  }
 });
 
 it("rejects symlink and hardlink aliases of a credential file", async () => {
